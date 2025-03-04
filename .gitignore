@@ -1,0 +1,24 @@
+# build output
+/bin/
+/dist/
+*.exe
+*.test
+*.wasm
+*.prof
+
+# local data: downloaded Kafka, client environments, run scratch (see scripts/)
+/.data/
+# what the README quickstart creates in the checkout
+/ringlog
+/ringlog-data/
+/data-[123]/
+node_modules/
+.venv/
+__pycache__/
+
+# editor / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+/web/dist/
