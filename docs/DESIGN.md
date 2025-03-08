@@ -191,3 +191,144 @@ Alternative considered: a reflection- or table-driven codec interpreting the sch
 run time. Much less generated code, but slower, and errors surface at run time instead of
 compile time. Generated straight-line code is also easier to read in a debugger.
 
+## 4. Storage engine
+
+Status: implemented (M1; compaction M2).
+
+### 4.1 Layout
+
+```
+<data>/node                               cluster id, node id, boot counter
+<data>/LOCK                               held (an OS lock) while a process owns the directory
+<data>/metadata/                          the metadata log (same engine as a partition)
+<data>/topics/<topic-id>-<partition>/
+    00000000000000000000.log              record batches, Kafka format v2, as produced
+    00000000000000000000.index            sparse offset index: (relative offset u32, position u32)
+    00000000000000000000.timeindex        sparse time index: (max timestamp i64, relative offset u32)
+    epochs                                leader-epoch table: (epoch, start offset) pairs
+    hardstate                             current term and vote (M3; section 6)
+```
+
+Segment and index files use Kafka's own on-disk formats and naming, so Kafka's
+`kafka-dump-log` tool can verify Ringlog's files; the matrix harness does this after
+the Ringlog leg. Index files are written when a segment is sealed and on clean
+shutdown; the active segment's indexes live in memory and are rebuilt by recovery.
+
+A record batch is stored exactly as the client sent it, with only the base offset and the
+partition leader epoch rewritten. Both fields sit outside the batch CRC by design of the
+format, so no checksum is recomputed and no payload is decompressed.
+
+### 4.2 Invariants
+
+- I1. A segment is a sequence of whole batches. The base offsets strictly increase, and
+  `batch[i+1].base > batch[i].last`.
+- I2. Every batch in the log passed CRC-32C validation when it was appended.
+- I3. Only the last segment (the active one) can contain bytes that were written but not
+  synced. A segment is synced, with its indexes, before the next one is created.
+- I4. `log start <= high watermark <= durable offset <= log end` when the fsync policy is
+  `always` (otherwise `durable offset` is defined as `log end`).
+- I5. The epoch table is strictly increasing in both epoch and start offset order, and no
+  entry starts beyond the log end.
+- I6. Index entries are advisory. A lookup uses them to find a starting position and then
+  walks batch headers, so a missing index entry costs time, never correctness.
+- I7. Every batch carries the epoch the epoch table gives for its offset. `Append` takes
+  no epoch argument: it stamps the current one, and refuses to run before an epoch has
+  been started.
+
+### 4.3 Recovery
+
+On open, sealed segments are trusted (I3) after a sanity check of their index files
+(rebuilt by a scan if absent or inconsistent). The active segment is scanned from its
+start: each batch must have a sane length, magic 2 and a correct CRC. The batch checksum
+does not cover the base offset or the leader epoch (the format leaves them outside so a
+broker can rewrite them), so those two are checked against what the log knows
+independently: offsets must be contiguous (I1; merely increasing in a compacted log) and
+the epoch must match the epoch table (I7). The scan stops at the first batch that fails,
+the file is truncated there,
+and the active segment's indexes are rebuilt from the scan. The epoch table is then cut
+back to the log end (I5). A clean-shutdown marker skips the scan.
+
+This keeps every batch that was fully written and synced, because a synced batch is
+intact on disk, and removes anything torn or never completed. The G3 storage test checks
+exactly that claim by cutting and corrupting files at random positions, and a deliberately
+broken recovery (CRC check disabled behind a test-only flag) shows the test can fail.
+
+The epoch table that recovery checks against is itself a file, so it carries a checksum
+and is never trusted when missing or damaged: recovery then uses only the checks that
+need no table and rebuilds the table from the batch headers. A rebuilt table has lost any
+zero-width epochs (they left no batch behind), so the node may under-report its last
+term. Section 6.7 says why that matters for voting and what a node does about it.
+
+Directory entries: a new log's directory is made durable by syncing its parent, and the
+simulated disk models this (an unsynced directory can vanish in a crash with everything
+in it). Two things the simulated disk does *not* model, stated so they are not assumed
+covered: a rename is treated as durable at once (the engine always syncs the directory
+straight after), and on Windows the real disk cannot sync a directory at all, so the
+durability of new entries and of atomic replaces there rests on NTFS behaviour that this
+project has not tested. Linux is the platform the durability claims are made for.
+
+Known limit: corruption *inside* synced data in the active segment (bit rot, not a torn
+tail) cannot be told apart from a torn tail without a durable checkpoint, and is handled
+the same way, by truncation. On a single node that silently loses whatever followed. In a
+Raft group it is worse in principle: a replica that drops an entry it had acknowledged
+can help elect a leader that lacks it. Most Raft implementations share this assumption
+that synced data stays intact. The fix would be a recovery-point checkpoint plus refusing
+to vote until re-synced from the leader. Not planned; written down so nobody assumes it.
+
+### 4.4 Epochs, truncation and what Raft needs from the log
+
+The log API is designed for Raft now, though M1 only exercises part of it:
+
+```go
+Append(batch) (base, last)              // leader path: assigns offsets, stamps the current epoch
+AppendAt(batch)                         // follower path (M3): offset and epoch already assigned
+TruncateToPosition(offset, epoch)       // drop a conflicting suffix: batches and newer markers (6.2)
+Holds(offset, epoch)                    // is this position a cut of this log?
+StartEpoch(epoch)                       // sync, then record (epoch, current log end) in the epoch table
+EpochAt(offset), EndOffsetFor(epoch)    // position checks
+LastPosition() (epoch, logEnd)          // the log's "last entry" for elections
+Read(offset, maxBytes, upTo)            // whole batches below a bound (the high watermark)
+OffsetForTimestamp(ts)
+Sync(), Synced()                        // make everything appended so far durable; how far that is
+Retain(now, upTo)                       // retention, never above the high watermark
+```
+
+### 4.5 Retention and compaction
+
+Retention deletes whole segments from the front, by total size (`retention.bytes`) and by
+age (`retention.ms`, judged by the segment's maximum timestamp), never the active segment.
+Files are closed before they are renamed or removed and nothing is memory-mapped, which is
+what makes this work on Windows where Kafka itself cannot delete a segment.
+
+Compaction (`Log.Compact`) rewrites sealed segments keeping the records a callback
+accepts; it is used for the internal `__consumer_offsets` log only, whose batches the
+broker writes itself, uncompressed (section 7 has the rule for what may be dropped). Each
+segment is replaced by writing a side file, removing the segment's index files, and
+renaming the side file over the segment, so no crash can pair an old index with a new
+segment; a test stops the disk after every single operation of a pass and reopens.
+Compaction of arbitrary topics would need the broker to decompress client batches; it is
+a stretch goal and would bring in the first third-party dependency (for snappy, lz4 and
+zstd).
+
+Consequence of never decompressing, stated here because it is a real difference from
+Kafka: for a *compressed* batch the broker validates the header and CRC but not the
+records inside, and a timestamp lookup that lands inside a compressed batch resolves to
+that batch's first offset instead of the exact record.
+
+## 5. Metadata
+
+Status: implemented; replicated since M3 (section 6.5).
+
+Cluster metadata (topics, their ids, partition counts, configs; in M3 replica assignments
+and node registrations; in M2 producer-id blocks) is a state machine fed by a log of
+commands. The commands are records in an ordinary log (`<data>/metadata/`), encoded with
+generated codecs. A change is *proposed* (appended), and takes effect only when it is
+*committed and applied*; the request that asked for it is completed by the apply step
+(2.5). On restart the log is replayed to rebuild the image. In M3 this log becomes a Raft
+group and "committed" becomes "committed by a quorum". Snapshots of the image, so the log
+can be trimmed, are M3 work.
+
+Topics are identified by a 16-byte id generated at creation, as in Kafka; names map to
+ids. Partition directories are named by id, so deleting a topic and recreating one with
+the same name cannot confuse old data with new.
+
