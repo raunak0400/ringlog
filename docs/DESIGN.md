@@ -656,3 +656,146 @@ periodic snapshot would bound it and is M4 work if start-up time needs it. In a 
 only the leader keeps the table, and builds it when it becomes leader (6.5); that is also
 the answer to truncation, since a node that truncates is a follower and holds no table.
 
+## 9. Simulator and checker (milestone 3), browser build (milestone 5)
+
+Status: implemented (M3); driven by hand and built for the browser in M5 (9.1). Results
+are in `reports/sim.json`, `reports/wasm.json` and the README.
+
+`internal/sim` owns N cores, N `memfs` disks, a virtual clock and one seeded generator.
+It is itself held to the determinism rules of 2.2 (`detlint` covers it): no goroutines, no
+clock, no map-order dependence. One run is a pure function of (profile, seed).
+
+**The loop.** A priority queue of events ordered by (virtual time, sequence number). An
+event is delivered to its node with `Handle`; the seed decides whether `EndBatch` follows
+at once or after more events due at the same instant; the node's outputs become future
+events. Each node's next timer deadline is an event too.
+
+**Faults**, all drawn from the seed:
+
+- network: per-message delay (so reordering), loss, duplication; partitions that cut a
+  set of links for a while, one-way or both ways; client connections are subject to the
+  same;
+- process: crash (the node object is discarded; the disk keeps only what was synced, with
+  the unsynced tail of each file lost or torn at a random byte) and restart;
+- disk: a slow disk, modelled as the node handling nothing for a stretch of virtual time;
+- clock: a stalled clock. For a while one node's clock stands still (as a suspended
+  virtual machine's does) while the node goes on handling whatever reaches it, and its
+  timers stay late by that much afterwards. Raft's safety never reads a clock; two of
+  the broker's conveniences do (check-quorum, and refusing to vote while a leader is
+  heard), and this fault is what stops them from hiding a stale leader from the checker.
+
+**Clients** are part of the simulation and speak in the same request values the real
+server decodes: an admin that creates topics; producers, idempotent or not, with
+`acks=all` or `acks=1`, that refresh metadata and retry on retriable errors and on
+silence; fetchers that read partitions from the leader; committers that commit and read
+back group offsets through the coordinator, giving up on a silent coordinator quickly;
+and hunters, which read a committer's offset from every node in turn, coordinator or
+not, because a node that was the coordinator a moment ago is the one that could answer
+with something stale. A response that never arrives is a timeout
+to the client, and the operation's outcome is then *unknown*.
+
+**The checker** works from the history the clients saw plus direct inspection of the
+nodes, and checks, with these exact meanings:
+
+1. *No acknowledged record is lost.* Every record of a produce that was answered with
+   success under `acks=all` is in the final log of its partition at the offset the
+   answer gave. A produce whose outcome is unknown or an error may be there or not.
+   `acks=1` successes are counted but not required to survive a leader failure.
+2. *Offsets are gap-free and ordered as acknowledged.* The final log of a data partition
+   has every offset from its start to its high watermark exactly once, and if one
+   produce was acknowledged before another was sent, its records have lower offsets.
+3. *No duplicates from an idempotent producer.* Each (producer id, epoch, sequence)
+   appears at most once in the final log. Non-idempotent retries may duplicate.
+4. *Committed offsets never regress.* Each key (group, topic, partition) is written by
+   one committer with increasing values. An OffsetFetch must return at least the largest
+   value whose commit was acknowledged before the fetch was sent, and no value that was
+   never sent.
+5. *At most one leader per group per term*, observed on the nodes at every step.
+6. *Replicas' committed prefixes agree.* At checkpoints and at the end, for every pair of
+   nodes and every group: below the smaller of their high watermarks, the epoch tables
+   agree and every offset both hold has identical bytes (in a compacted log one side may
+   lack an offset the other still has).
+7. *A crash forgets nothing acknowledged.* After a restart a node's last position in each
+   group is not behind any position it acknowledged to a leader, and its term and vote
+   are not behind what it sent (6.7).
+
+A run ends by healing every fault, restarting every node, and waiting for the cluster to
+answer; then the final logs are read through the client API as well as from the disks.
+A run that does not converge after healing is counted and reported as such; it is not
+silently dropped from the denominator.
+
+**Planted bugs** are test-only flags on the core, each run over the same seeds as the
+clean build, and a detection means a *checker invariant* fired (the report says which); a
+hang or a crash of the simulator does not count:
+
+| Flag | The bug |
+|---|---|
+| `TestPlantAckBeforeQuorum` | `acks=all` is answered when the batch is durable on the leader alone |
+| `TestPlantAckBeforeSync` | a follower acknowledges entries before syncing them |
+| `TestPlantNoTermCheck` | a node accepts AppendEntries from a leader of an older term |
+| `TestPlantNoDedup` | a retried idempotent batch is appended again (milestone 2) |
+| `TestPlantCommitOldTerm` | a leader counts a quorum's match as committed before its own marker is part of it |
+| `TestPlantVoteAnyLog` | a vote is granted without comparing last positions |
+| `TestPlantNoReadBarrier` | OffsetFetch is answered without confirming the coordinator still leads (6.5) |
+
+The table lives in `internal/sim/plants.go`, outside the tests, so the browser build can
+offer the same bugs.
+
+**Profiles** (the campaign reports seeds, operations, faults and violations per
+profile): a three-node cluster under crashes and torn writes; a three-node cluster under
+partitions, loss, duplication and reordering; a five-node cluster under everything at
+once, slow disks and stalled clocks included; and a three-node cluster with frequent
+partitions and long clock stalls. Their exact parameters live in `internal/sim` and are
+printed into the report.
+
+**Determinism.** The same (profile, seed) is run twice and must produce the same hash
+over every event delivered and every output produced, and the same bytes on every disk.
+The planted map-order bug of milestone 1 is the negative control here as well.
+
+Ten runs (five profiles, two seeds each) have their hashes pinned in
+`internal/sim/golden_test.go`, recorded before milestone 5 touched the simulator: any
+later change that alters what a run does, however slightly, fails that test.
+
+### 9.1 Driving a run by hand, and the browser build (milestone 5)
+
+**Seeing a run.** After `World.Trace()` the simulator records each delivered event with a
+description (an AppendEntries of which group, term and position; a client's request; a
+fault), each client request with its outcome (acknowledged at an offset, refused with an
+error, or no answer and so unknown), and each invariant found broken. A violation found
+when the final logs are judged points at its evidence: an acknowledged record missing
+from the final log points at the event in which the acknowledgement arrived. `Snapshot`
+and `LogOf` read every node's groups (role, leader, term, log start and end, synced
+offset, high watermark), the cut links and the messages in flight. None of this draws
+from the generator, schedules an event or writes to the hash, so a traced run is the same
+run; the golden runs above are replayed with tracing on (`web/test/scenarios.json`) and
+match.
+
+**Driving a run.** `Step`, `RunFor`, `Crash` (power loss, torn write, or every unsynced
+write lost), `Restart`, `Partition`, `Heal`, `SlowDisk`, `StallClock`, `SetNetwork`
+and `Finish`, which is the end of `RunToEnd` (heal, converge, read back, judge) split out
+so a person can call it. Each is an input to the run. The determinism contract is:
+*a session is a pure function of its seed, profile, planted bug and input log*, where the
+log holds the calls that change the run, in order, and every call is applied between two
+events. `RunFor(d)` delivers every event due up to `now + d` and then sets the clock
+there; since no event is scheduled except while one is handled or by an input, where the
+clock stopped between two inputs cannot matter, which is why one script cut into slices
+of 7, 50 or 500 ms gives one hash (`internal/simapi` tests this, and the browser check
+repeats it). Calls that only read change nothing; a test makes every read call between
+every input and compares hashes.
+
+**`internal/simapi`** wraps a world in a `Session` that answers calls named by a string
+with JSON arguments and a JSON result, records the input log, and can replay one.
+`cmd/simwasm` is that dispatch compiled for `GOOS=js GOARCH=wasm` behind one JavaScript
+object (`create`, `call`, `close`, `profiles`, `plants`, `exit`); seeds and hashes cross
+as strings because a JavaScript number cannot hold 64 bits. Nothing in the core or the
+simulator knows it is in a browser. `web/API.md` lists every call and its cost;
+`web/index.html` is the demo page (the simulator in a Web Worker, with the seed, profile, planted bug and input log in the URL); `web/lab.html` is the plain test page.
+
+**Proving the two builds agree.** `cmd/simreplay` plays the scenarios natively and writes
+every input with the result it got; Node loads the WebAssembly build (driven by our own
+script, because Go's `wasm_exec_node.js` treats a program waiting for calls as
+deadlocked) and must get the same result for every call and the same verdict.
+`scripts/wasm.sh` does both; it is part of `scripts/test.sh` and has a CI job, and it fails
+rather than skips when Node is missing. The build is about 6.9 MB (1.8 MB gzipped), most
+of it the generated codec and `fmt`.
+
