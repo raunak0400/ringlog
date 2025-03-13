@@ -332,3 +332,327 @@ Topics are identified by a 16-byte id generated at creation, as in Kafka; names 
 ids. Partition directories are named by id, so deleting a topic and recreating one with
 the same name cannot confuse old data with new.
 
+## 6. Replication
+
+Status: implemented (M3), with the limits listed in 6.9 and section 14.
+
+### 6.1 Layout
+
+One Raft group per partition, plus one Raft group for the metadata log. The alternative,
+a single Raft group for the whole broker, is simpler, but every partition would share one
+leader and one log, so there is no spreading of load and one slow disk stalls everything;
+it also would not look like Kafka to clients, which expect per-partition leaders. The cost
+of per-partition groups is per-group overhead (timers, heartbeats, a small state file).
+
+**Membership is static and every node is a voter of every group.** A cluster is the list
+of nodes given to every node at start (`--cluster`), and the replication factor of every
+topic is the cluster size. CreateTopics accepts a smaller requested factor and reports
+the real one (a client asking for one replica gets three: more durability than asked,
+never less) and refuses a larger one. This is a deliberate limit of the milestone, not of
+the design: per-topic replica sets need the assignment in the topic record and a way for
+non-replicas to learn leaders, and neither is needed for the gates. Changing the node
+list of a running cluster is not supported.
+
+The partition's Kafka log *is* the Raft log. There is no second log and no translation
+between Raft indexes and Kafka offsets:
+
+- **Entries** are record batches. A batch's `PartitionLeaderEpoch` is the Raft term of the
+  leader that appended it.
+- **Term and vote** persist in the group's `hardstate` file, replaced atomically (write
+  temporary, sync, rename, sync directory) before any message that depends on them is
+  sent.
+- **The new leader's no-op.** Raft requires a leader to commit an entry of its own term
+  before it may count earlier entries as committed. Appending a control batch would do
+  it, as KRaft does on its metadata log, but it would consume an offset on every
+  election, and offsets would differ from Kafka's from the first election on (the
+  matrix's restart tests check exact offsets on both brokers). Instead the no-op is a
+  zero-width entry, the *marker*: the epoch-table record (term, log end at election).
+
+### 6.2 Positions: the one idea the zero-width marker needs
+
+Think of the log as a sequence of entries of two kinds: batches, which occupy offsets, and
+markers, which occupy none. Marker T sits where leader T's log ended when it was elected,
+and every batch of term T comes after it. The epoch table (4.1) is exactly the list of
+markers.
+
+A *position* is a cut in that sequence, written (offset, epoch): everything before
+`offset`, and of the markers that sit at `offset`, those up to `epoch`. Positions are
+compared by offset, then epoch. Within one term a single leader creates the entries, so,
+as in Raft, two logs that both contain position (X, T) are identical before it (log
+matching).
+
+A log *holds* (X, T) when its epoch table has T, T's range covers X (start of T <= X <=
+start of the next epoch, or the log end), and X is not beyond the log end. Nothing about
+bytes enters this test, which is what lets compacted logs replicate (6.6).
+
+- **Last position** of a log: (log end, newest epoch in the table). Elections compare last
+  positions by epoch first, then offset, as Raft compares (last term, last index).
+- **AppendEntries** carries the previous position, then entries in order (markers and
+  batches), and the leader's high watermark. A follower that does not hold the previous
+  position answers with the end offset of the newest epoch it has at or below the one
+  asked about (the question OffsetForLeaderEpoch answers), and the leader steps back to
+  the newest position both logs hold.
+- **A follower truncates only on a real conflict.** It walks the entries: one it already
+  has (same epoch at that offset) is skipped; at the first it lacks, anything it holds
+  beyond that point is removed with `TruncateToPosition` and the rest is appended. A
+  duplicated or reordered message from the same leader therefore never shortens a log,
+  which matters because the leader may already have counted the longer log.
+- **`TruncateToPosition(offset, epoch)`** removes batches at or after `offset` *and*
+  markers newer than `epoch` (including those sitting exactly at `offset`, which the
+  milestone 1 `TruncateTo` kept). It is several disk operations (remove later segments,
+  cut one file, rewrite the epoch table), and a crash between them can leave a state
+  that is no cut of any log, so the intent is written first as a small marker file and
+  `Open` finishes a truncation it finds announced. The milestone 1 code had no marker;
+  the first test that stopped the disk after every operation of a truncation found a
+  log that would not reopen (`docs/BUILD_NOTES.md`, entry 15).
+- **Commit.** Each voter's *match* is the newest position of the leader's log it is known
+  to hold durably. The commit point is the highest position matched by a quorum, and it
+  only counts once its epoch is the leader's own term (it includes the leader's marker).
+  The high watermark is its offset. Followers take min(leader's high watermark, the end
+  of what this message proved they share with the leader).
+- **Durability before acknowledgement.** A follower's answer is sent from `EndBatch`,
+  after its log is synced (under `fsync=always`). A marker is only written after the log
+  below it is synced (`StartEpoch` syncs first), so the epoch table can never describe
+  offsets that a crash then takes away.
+
+### 6.3 Elections, and what a restart knows
+
+Standard Raft with two additions. **Pre-vote**: a node asks "would you vote for me?"
+before it increments its term, and peers say no while they are hearing from a leader, so
+a node cut off from the cluster does not write a new term to disk on every timeout or
+depose a healthy leader when it returns. **Check-quorum**: a leader that has not heard
+from a quorum for two election timeouts steps down, so clients are not left waiting on a
+leader that can no longer commit.
+
+A single-voter group skips all of it: it elects itself when it is opened. That is the
+single-node broker of milestones 1 and 2, unchanged in behaviour: not a second code
+path, the same one with a quorum of one.
+
+After a restart a node knows its log and its term but not the commit point, which Raft
+keeps in memory. Milestones 1 and 2 could treat the whole recovered log as committed;
+with more than one voter that is wrong, and three things that leaned on it change:
+
+- The high watermark of a group starts at the log start and is learnt from the leader.
+  Retention and compaction, which never work above it, simply wait.
+- The metadata image is rebuilt only up to a *commit hint*: the metadata group stores its
+  high watermark in its `hardstate` whenever it advances (it advances rarely). Topics
+  named below the hint are opened at start; the rest appear when the leader's commit
+  point reaches the node.
+- Start-up no longer deletes partition directories the image does not name: with a stale
+  image those may hold replicated data the node has acknowledged. A directory is removed
+  only when a topic-deleted record naming it is applied (at replay or live).
+
+A topic's first leaders are not left to timeouts: applying the topic-created record makes
+one node per partition (chosen from the topic id and partition index, so every replica
+computes the same answer) start an election immediately.
+
+### 6.4 What clients see
+
+Metadata lists every node of the cluster and, for each partition, the leader this node
+believes in and its epoch (the Raft term). Produce, Fetch, ListOffsets and
+OffsetForLeaderEpoch are served by the leader only; any other node answers
+`NOT_LEADER_OR_FOLLOWER`, and a leader that loses its term completes what was waiting on
+it with the same code. A request carrying a stale or too-new epoch gets
+`FENCED_LEADER_EPOCH` or `UNKNOWN_LEADER_EPOCH`. All are retriable and make clients
+refresh metadata. CreateTopics and DeleteTopics go to the metadata leader (the
+"controller" in Metadata responses); another node answers `NOT_CONTROLLER`.
+
+- `acks=all` is answered when the batch is below the high watermark: held durably by a
+  quorum. `acks=1` when it is durable on the leader; such a record can be lost if the
+  leader fails before replicating it, as in Kafka.
+- A produce that was waiting when its leader stepped down gets an error although the
+  batch may still be committed by the next leader. Without idempotence the client's
+  retry can then duplicate it, as in Kafka; with idempotence the retry is recognised.
+- A deposed leader that has not noticed yet can still serve Fetch below its own high
+  watermark. That data is committed, so the answer is stale but never wrong.
+
+### 6.5 Metadata, producer ids and the coordinator in a cluster
+
+- **Metadata** is the state machine of the metadata group. `applyRecord` is a function of
+  the record alone (no clock, no randomness), so every replica computes the same image.
+  The cluster id is a record too: the first metadata leader proposes one if the image
+  has none. (Two on-disk formats changed for this without a version bump, because no
+  release exists: the cluster id left the `node` file, and the producer-id block record
+  gained the incarnation it belongs to. A data directory written by a milestone 2
+  build is not readable by this one, and nothing tries to convert it.)
+- **Proposals from other nodes.** Two things are proposed by whichever node a client
+  happens to ask: a block of producer ids, and the creation of `__consumer_offsets`.
+  A node that is not the metadata leader forwards the *intent* to the leader, which
+  builds the record; the requester acts when it sees the record applied, and repeats the
+  intent if it does not.
+- **Producer state** (section 8) is a function of the log, rebuilt when a node becomes
+  leader of the partition, which also covers truncation: only followers truncate, and
+  followers keep no producer table.
+- **The group coordinator** of a group is the leader of the offsets partition its id
+  hashes to. On gaining leadership a node replays that partition (its whole log: a
+  leader's log is never truncated, so all of it will be committed once the marker is)
+  and serves the groups once its marker is committed. On losing it, it forgets them and
+  answers `NOT_COORDINATOR`. Members find the new coordinator and carry on with the
+  generation the log recorded.
+- **OffsetFetch is a linearizable read.** A deposed coordinator could otherwise return a
+  committed offset older than one a newer coordinator has acknowledged. Before
+  answering, the coordinator confirms it is still leader with one round of heartbeats to
+  a quorum (Raft's ReadIndex); no clock assumption is involved.
+- **Two verdicts wait for the same confirmation**, because a client acts on them
+  destructively and they are only true of the *current* log: "that fetch offset is
+  beyond the end of the log" (`OFFSET_OUT_OF_RANGE`, on which a consumer resets its
+  position) and "your sequence numbers do not follow" (`OUT_OF_ORDER_SEQUENCE_NUMBER`,
+  fatal to an idempotent producer). A leader deposed without noticing has a shorter log
+  than its successor and would say both to healthy clients. Unconfirmed, the answer is
+  `NOT_LEADER_OR_FOLLOWER`. Both were found by the simulator once it had clocks that
+  stall (BUILD_NOTES 21). The common path, a fetch within the log or a batch in
+  sequence, pays nothing.
+
+### 6.6 Compaction and Raft (risk 1 of milestone 2, resolved)
+
+Each node compacts its own copy of an offsets partition, so replicas' files differ.
+That is sound because nothing in 6.2 compares bytes, provided:
+
+1. Compaction only removes records below the node's own high watermark, judged only by
+   records that are themselves below it (BUILD_NOTES 13). Truncation never reaches below
+   the commit point, so the two never touch the same offsets.
+2. A compacted batch keeps its offset range and epoch (`record.Filter`), and compaction
+   never changes the log end or the epoch table.
+3. The rule for what is superseded is computed from the log itself (first pass: newest
+   offset per key below the high watermark; second pass: rewrite), not from the
+   coordinator's memory, so a follower can compact too.
+4. A follower catching up through a compacted stretch receives batches with offset gaps
+   between them. `AppendAt` accepts a batch that starts beyond the log end on a
+   compacted log, and if a marker or the end of the leader's log lies inside a gap the
+   follower moves its log end there by starting a new segment at that offset
+   (`AdvanceTo`), which makes the new end durable in the segment's name.
+5. Why a follower with gaps cannot become a leader that lacks something: a record is only
+   compacted away when a committed record supersedes it, and a node that lacks the
+   superseding record has a last position behind a quorum's, so it loses the election.
+
+Until the campaign of 6.8 is green with compaction enabled, compaction runs only in
+single-voter groups; the checklist says which state the code is in.
+
+### 6.7 The marker and voting (correcting milestone 1's note)
+
+Section 4.3 used to say that a node which loses a zero-width epoch "can lose an election
+but cannot claim entries it lacks". That missed the voter's side: a node that
+under-reports its last epoch can *grant* a vote it should refuse, and with it elect a
+leader that lacks committed entries. So every path that can drop a marker matters:
+
+| Path | When | Inside the fault model? |
+|---|---|---|
+| `TruncateToPosition` | a follower removing a conflicting suffix | by design; never below the commit point |
+| `trimEpochs` at recovery | a marker pointing past the recovered log end | prevented: the log is synced before a marker is written |
+| `Retain` | markers below the log start collapse into the one in force there | harmless: the newest marker always survives, and positions below the log start are committed |
+| `rebuildEpochs` | the `epochs` file is missing or fails its checksum | outside it (damage to a synced file); a node that had to rebuild neither votes nor stands until it has accepted entries from a leader |
+
+The simulator checks the property directly: after any crash under `fsync=always`, a
+node's last position is not behind any position it acknowledged.
+
+### 6.8 Simulator, checker and planted bugs
+
+See section 9.
+
+### 6.9 Status checklist (updated as the milestone proceeds)
+
+- [x] storage: `TruncateToPosition`, `Holds`, `StartEpoch` syncs first, crash-safe
+      truncation (a redo marker; BUILD_NOTES 15), hard-state file
+- [x] core: Raft per group (pre-vote, election, replication, commit, check-quorum)
+- [x] core: multi-voter start-up (commit hint, no directory sweep, cluster-id record)
+- [x] core: leader-only serving, NOT_CONTROLLER, forwarding of intents
+- [x] core: coordinator load and unload on leadership change; OffsetFetch read barrier
+- [x] simulator: network, faults, clients, checker; cluster determinism test
+- [x] planted bugs (seven) and campaign tests; 3,000 runs clean before the full campaign
+- [x] the full campaign of 10,000 seeds per profile, and planted-bug rates, in `reports/sim.json`
+- [ ] compaction in multi-voter groups (6.6 items 3 and 4): not enabled; the offsets
+      log of a cluster grows until it is
+- [x] server: peer transport, `--cluster`; three servers on loopback (`TestThreeNodeCluster`)
+- [x] real-process chaos test; the six failover cells, proven against a three-broker
+      Kafka first (on the laptop the Kafka cluster runs only briefly, alone, under the
+      benchmark lock, with 2.5 GB free and 128 to 256 MB heaps: `scripts/cluster.sh`)
+- [ ] not planned for this milestone: replication factor below cluster size, changing
+      membership, a follower that has fallen behind the leader's log start (it needs the
+      equivalent of a snapshot install; until then it stays behind and says so in its log)
+
+What the simulator showed about its own planted bugs. Two results are facts about the
+design: `TestPlantCommitOldTerm` is never detected, because a leader's marker always
+travels in the same message as the older entries it protects, so the condition the flag
+removes is never the deciding one; and `TestPlantNoTermCheck` is detected rarely,
+because check-quorum makes a stale leader step down within two election timeouts, which
+leaves a narrow window for its messages to do harm. The third was a gap in the
+simulator, since closed: `TestPlantNoReadBarrier` was detected nowhere until the
+simulator gained clocks that stall and clients that read committed offsets from every
+node (BUILD_NOTES 20). With trustworthy clocks check-quorum deposes a stale coordinator
+before its successor has acknowledged anything, so the barrier has nothing to stop; it
+earns its place exactly when a clock cannot be trusted.
+
+## 7. Consumer groups and offsets
+
+Status: implemented (M2); coordinator fail-over since M3 (section 6.5).
+
+The classic group protocol (JoinGroup, SyncGroup, Heartbeat, LeaveGroup), which every
+client in the matrix uses by default. It is a state machine in the core
+(`internal/core/groups.go`): a group is Empty, PreparingRebalance (collecting JoinGroup
+requests), CompletingRebalance (waiting for the leader's SyncGroup) or Stable. JoinGroup
+and SyncGroup responses are parked like any other waiter and released by the state
+machine; session, rebalance and sync deadlines are entries in the node's one timer heap,
+so a rebalance is as deterministic as a produce.
+
+A group is coordinated by the leader of the `__consumer_offsets` partition its id hashes
+to, as in Kafka, so that in M3 coordinator fail-over is just partition leader fail-over.
+The topic is created through the metadata log the first time a group needs it.
+
+**What is durable.** Two kinds of record, in that partition, in Kafka's own formats
+(generated from Kafka's group-coordinator definitions, so `kafka-dump-log
+--offsets-decoder` reads Ringlog's offsets log, and the harness checks that it does):
+
+- a committed offset per (group, topic, partition);
+- the group's generation, protocol, leader, members and assignments, written each time a
+  rebalance completes (when the leader's SyncGroup arrives) and when the group empties.
+
+A request that writes a record is answered when the record is committed, and a committed
+offset becomes visible to OffsetFetch at that same moment, not before. On start the
+partitions are replayed. A group comes back Stable with its generation and members, each
+with one session timeout to make itself heard, so consumers keep heartbeating across a
+broker restart with no rebalance. A rebalance that was in progress is not durable: the
+members time out and rejoin.
+
+**Compaction.** The offsets log is compacted on the retention timer: an older commit for
+a key that has a newer one is dropped, and a tombstone once nothing older remains. The
+rule that makes this safe, learnt the hard way (`docs/BUILD_NOTES.md`, entry 13):
+compaction only judges records below the high watermark, using only knowledge that is
+itself committed. M3 needs the same rule against the Raft commit index.
+
+Alternatives considered: keeping group membership purely in memory (simpler; a broker
+restart then forces every group to rebalance, which the commit-resume cell would not
+notice but users would); a separate key-value store for offsets (a second storage engine
+and a second replication story, for something a compacted log already does).
+
+Not implemented: static membership's special treatment (a member with
+`group.instance.id` is an ordinary member), expiry of offsets of long-empty groups,
+DeleteGroups and OffsetDelete, and the newer consumer protocol (KIP-848), which no client
+in the matrix uses by default.
+
+## 8. Idempotent producer
+
+Status: implemented (M2). Transactions are not; a transactional id or a transactional
+batch is refused.
+
+InitProducerId hands out producer ids from blocks allocated by a record in the metadata
+log, so ids are unique across restarts (and, in M3, across nodes). An idempotent producer
+with no transactional id always gets a fresh id with epoch 0, as in Kafka.
+
+Each partition keeps a table: producer id -> (epoch, last sequence, the last five
+batches' sequence ranges and offsets). The rules are Kafka's (`checkSequence` in
+`internal/core/producers.go`): a batch whose sequence range matches one of the last five
+is a retry, and is answered with the offsets it got the first time, after that first
+copy is committed, and is not appended; a gap is `OUT_OF_ORDER_SEQUENCE_NUMBER`; an older
+epoch is `INVALID_PRODUCER_EPOCH`; a new epoch must start at sequence 0; a producer the
+partition has no record of may start anywhere, because retention may have removed its
+history.
+
+The table is a pure function of the log. It is rebuilt from the batch headers when the
+partition is opened and updated by the same code on every append; nothing about it is
+stored separately. So it survives a restart for the same reason the records do, and in
+M3 every replica will hold the same table because every replica holds the same log, with
+no extra protocol. The cost is a header scan of the whole partition at start-up; a
+periodic snapshot would bound it and is M4 work if start-up time needs it. In a cluster
+only the leader keeps the table, and builds it when it becomes leader (6.5); that is also
+the answer to truncation, since a node that truncates is a follower and holds no table.
+
