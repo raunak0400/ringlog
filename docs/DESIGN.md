@@ -799,3 +799,298 @@ deadlocked) and must get the same result for every call and the same verdict.
 rather than skips when Node is missing. The build is about 6.9 MB (1.8 MB gzipped), most
 of it the generated codec and `fmt`.
 
+## 10. The real server
+
+Status: implemented (M1); admin listener, console and containers in M5 (10.1, 10.2).
+
+- One loop goroutine owns the core. Each connection has a reader goroutine (frame,
+  decode, post event) and a writer goroutine (encode, write).
+- **Per-connection ordering.** Kafka promises that the requests of one connection are
+  processed in order and answered in order, and clients may rely on a request seeing the
+  effects of the one before it. The loop therefore hands a request to the core only when
+  every earlier request of its connection has been answered, with one exception: a run
+  of Produce requests. A produce need not see the previous one committed, only be
+  appended after it, so consecutive produces go to the core together (at most 8 are
+  read ahead), and one sync covers them all (section 13). Answers are put back into request
+  order by the loop before they reach the writer.
+- In a cluster, each node dials every other node and sends on that link only; what it
+  receives arrives on the links the others dialled. A link has a bounded queue and is
+  best effort: a full queue or a dead connection drops messages and Raft retries. Peer
+  messages are generated codecs like everything else on the wire.
+- **A link must notice a dead peer without writing to it** (`internal/server/peers.go`).
+  The only traffic back on a link is a one-byte ping from the receiver every quarter of
+  an election timeout (`pingPeer`); the sender reads it (`watchLink`), so a FIN or reset
+  ends the link at once and, once the peer has pinged, one election timeout of silence
+  does, and the sender redials (re-resolving the name) with nothing queued. Without this
+  a node that had nothing to send to a peer (a follower sends nothing to other
+  followers) kept a link to a replaced pod's vanished IP as if it were up, and its votes
+  went into a send buffer for up to a minute: the Kubernetes stall of 10.2. Alternatives
+  considered: TCP keepalive does nothing while unacknowledged data is queued, and
+  `TCP_USER_TIMEOUT` is Linux-only and still needs a write to start its clock; neither
+  sees the FIN on an idle link. A new peer protocol version was rejected because nodes
+  of the old and new versions must keep talking during a rolling upgrade: the magic is
+  unchanged, an old receiver never pings and the sender only applies the idle limit to
+  a peer that has pinged, and an old sender never reads the pings (they sit in its
+  receive buffer; if it ever fills, the receiver closes the connection and the old sender
+  redials on its next write).
+- Frames larger than `socket.request.max.bytes` close the connection before allocation.
+- A request for an API or version that is not served gets the protocol's
+  `UNSUPPORTED_VERSION` answer where one exists (ApiVersions); otherwise the connection
+  is closed, because a response cannot be encoded for a version the broker does not know.
+- Configuration by flags, environment (`RINGLOG_*`) and an optional file. Structured
+  logs through `log/slog`, as text or JSON (`--log-format`), at a chosen level
+  (`--log-level`), every line carrying the node id.
+
+### 10.1 Admin listener and console (milestone 5)
+
+`--admin host:port` starts a plain HTTP listener (`internal/server/admin.go`). It has no
+authentication, like the peer port, and must not be reachable from outside.
+
+- **Reading the core without breaking its rules.** HTTP handlers run on their own
+  goroutines, and the core belongs to the loop goroutine. A handler posts a closure to the
+  loop's event channel (`inspectReq`), the loop runs it between two events and hands the
+  copy back. The core gains read-only accessors (`ConsumerGroups`, `Voters`, `Groups`,
+  `Stats`) and no locks.
+- **`/metrics`**: Prometheus text format, written by hand (the broker has no
+  dependencies): requests and a latency histogram per API key, measured from the moment
+  the request's last byte was read to the moment its answer was handed to the
+  connection's writer; client and peer bytes in and out; connections; the core's
+  counters (batches appended and replicated, syncs, truncations, parked fetches, retention);
+  per Raft group and node: log size, segments, start, end, synced offset, high watermark,
+  term, leader, leadership and readiness; per consumer group: members, generation,
+  committed offsets and lag. A test parses the whole output with a strict format checker.
+- **`/healthz`** answers 200 while the loop answers: the process is alive and not wedged.
+  **`/readyz`** answers 200 when every Raft group on the node has a known leader, none has
+  failed, and any group this node leads has committed its first entry. A restarted node
+  is therefore not ready until it has heard from the leaders, which is what a rolling
+  restart must wait for before taking down the next node.
+- **The console** (`internal/server/console/`, embedded with `go:embed`, plain HTML and
+  JavaScript, no build step): brokers, topics, every partition's leader, replicas, log
+  start and high watermark, consumer groups with members and lag, the node's own Raft
+  groups, a live tail of a partition and a produce form. It gets its data through the
+  Kafka protocol from the node itself (`internal/kclient`), so it sees exactly what a
+  client would; only the Raft details come from the core. The produce form writes with
+  `acks=all` to the partition's leader.
+
+### 10.2 Containers and Kubernetes (milestone 5)
+
+- **Image** (`Dockerfile`): a static build copied onto `distroless/static-debian13:nonroot`,
+  running as user 65532, with no shell. Health checks therefore use the binary itself:
+  `ringlog probe URL` exits 0 on a 200. A second target holds `rl-smoke`, the franz-go
+  test client of the CI jobs (`matrix/smoke`).
+- **Identity.** `--node-id auto` takes the number after the last `-` of the host name plus
+  one, so pod `ringlog-0` of a StatefulSet is node 1. In a cluster an empty
+  `--advertise` means "my entry in `--cluster`", so every node can listen on `0.0.0.0` and
+  advertise its stable DNS name (`ringlog-0.ringlog`).
+- **StatefulSet** (`deploy/k8s/ringlog.yaml`): three pods with a volume each, a headless
+  service that publishes not-ready addresses (peers must reach each other before any of
+  them can be ready, since readiness needs a quorum), `Parallel` pod management (one pod
+  alone can never become ready, so ordered start-up would wait forever), a startup probe
+  so a long recovery is not killed by the liveness probe, readiness on `/readyz`, and a
+  PodDisruptionBudget of one. A rolling update still replaces one pod at a time and waits
+  for it to be ready.
+- **Compose** (`deploy/compose.yaml`): the same three nodes on one Docker network, each
+  console published on the host.
+- **Evidence.** None of these files has been run on the development laptop, which has no
+  Docker; CI runs them on every push. In run 48057278539 (`7f23655`): the image is
+  13.0 MB and runs as user 65532 (`reports/image-ci.json`, `image_bytes`, `image_user`);
+  compose's three nodes served the smoke client 1,000 records, each consumed once
+  (`reports/compose-ci.json`, `smoke.facts`); and the `kubernetes` job replaced the three
+  pods of the StatefulSet on a single-node kind cluster inside the CI runner, each after
+  the previous one passed `/readyz`, under an `acks=all` producer and a group consumer
+  running in a pod: 5,315 records acknowledged, 0 lost, 0 duplicates, the longest gap
+  between acknowledgements 5,531 ms against the 20 s bound
+  (`reports/kubernetes-rolling-ci.json`, `rolling.facts`). That is a restart with the
+  same image on one machine, not an upgrade on a real cluster.
+- **The rolling restart stalled once; the cause is fixed, and the test is now bounded.**
+  In the `kubernetes` job's first run (`reports/kubernetes-rolling-ci-47996516515.json`)
+  no record was acknowledged for 73,211 ms (`longest_gap_between_acks_ms`) and every pod
+  was unready for about 70 s, starting as the third pod was replaced. The cause was the
+  peer link described in 10: a broker that had nothing to send to a replaced pod kept a
+  link to its vanished IP, and when the next pod went the two survivors could not complete
+  a vote over it until its send buffer filled. Repeated CI runs with diagnostics saw such
+  links in 14 of 15 repetitions of the unfixed build, for 8 to 67 s, and in 0 of
+  16 of the fixed one (`reports/kubernetes-stall-*.json`); the
+  73 s stall itself was not reproduced there, and the laptop test
+  `TestRollingRestartWhenReplacedPeersVanish` reproduces it. The whole account is
+  BUILD_NOTES 26.
+- **The gap bound.** `rl-smoke rolling -max-gap` fails a run in which acknowledgements
+  stop for longer than the bound, counted up to the end of producing; the Job sets 20 s.
+  One pod replacement takes away at most one leader while the readiness gate keeps two
+  nodes serving, and the client gets past that loss within about 11 s: up to 2 s before a
+  follower stands (the election timeout is drawn between 1 and 2 base timeouts of 1 s),
+  up to 2 s more for one split vote, up to 1 s for a link to a replaced peer to be noticed
+  (the peer idle limit), and on the client's side up to 5 s before franz-go refreshes its
+  metadata (`MetadataMinAge`) plus about 1 s of retry backoff; a client dial into the dead
+  address (franz-go gives up after 10 s) fits inside it. With the peer links fixed the
+  rollout's steps take about 4 s (31 of 32 after the fix 3.6 to 4.7 s), so if the next
+  pod leads the partitions too a second loss can fall into the same gap and add the time
+  between the two: 15.7 s, plus a quarter for a 2-CPU runner. That chain is derived, not
+  observed. A pod's restart
+  time is deliberately left out; a gap that contains one means the gate failed, which is
+  what the bound must catch. Not covered: a step of about 5 to 11 s that still chains
+  (up to about 22 s in theory), and a third loss in the same gap (every partition moving
+  twice onto the next pod to go, about 20.4 s); neither seen in 16 repetitions. Clean
+  gaps on record run from 37 ms to 10.2 s; the longest, in a fixed-build run, was one
+  leader loss and, by its timing, a client dial into the dead address (BUILD_NOTES 26).
+- **The readiness rule** makes the rollout wait for a known leader, not for a replica that
+  has caught up, nor for every peer to have reached the restarted node. Neither caused
+  the stall; the second is now a window of about one second rather than a minute.
+
+## 11. Failure handling summary
+
+| Failure | Behaviour |
+|---|---|
+| Torn or partial write at the log tail | Truncated at recovery (4.3) |
+| Crash between segment roll steps | Empty or missing newest segment is recreated; orphan index files removed |
+| Disk write or sync error | The partition is marked failed and answers `KAFKA_STORAGE_ERROR`; the node does not pretend the write happened |
+| Corrupt batch from a client | Rejected with `CORRUPT_MESSAGE`; nothing appended |
+| Second process on the same data directory | Refuses to start (`LOCK`) |
+| Client stalls reading a response | Only its own writer goroutine blocks; the loop does not |
+| Node crash, leader loss, partition (M3) | Raft election; clients fail over on retriable errors |
+
+## 12. What I would do differently with more time
+
+- Parallelism: shard partitions across several cores, each a deterministic state machine,
+  with cross-shard messages as events. Needed to scale past one CPU; not needed for the
+  gates.
+- Zero-copy fetch: have the core answer with (file, position, length) references and let
+  the writer goroutine use `sendfile`. Committed data is immutable, so it is safe; it
+  needs a reference count so retention cannot remove a segment being sent.
+- Decompress on the broker, to validate inner records and compact any topic.
+- Dynamic membership and partition reassignment.
+
+## 13. Performance (milestone 4)
+
+Status: measured (M4). The numbers are in `reports/bench.json` and the README; this
+section is about what they mean for the design.
+
+### 13.1 How the head-to-head is run
+
+`rl-matrix -bench` (`scripts/bench.sh`): Apache Kafka 4.4.0 and Ringlog, one node each,
+on the same machine, driven by Kafka's own `kafka-producer-perf-test`,
+`kafka-consumer-perf-test` and `kafka-e2e-latency` with identical arguments. One broker
+runs at a time, each run on a fresh data directory; the contenders are interleaved run
+by run and the order rotates, so drift in the machine's load hits them equally; total
+CPU load is sampled for 30 seconds before every session and recorded, and the harness
+waits for a quiet machine by a rule fixed in the code (measure at or below 15%; after
+ten minutes accept up to 30%; give up after forty). The machine was shared and mostly
+not quiet, so most sessions of the committed run started above 15%; the README prints
+every session next to its load instead of leaving that to the medians. Nothing is
+deleted during a run.
+Durability is like for like: Kafka's default (no fsync per batch) against `--fsync
+never`, which is page-cache durability on both sides (neither has forced a record to
+disk when it acknowledges it). Ringlog's own default, `--fsync always`, is measured and reported separately.
+
+Three targets were fixed before any of this was built and are not moved: at least half
+of Kafka's single-node producer throughput at `acks=1`; start-up under a tenth of
+Kafka's; idle memory under a fifth.
+
+### 13.2 Where the time goes
+
+A CPU profile of the broker under `kafka-producer-perf-test` with `--fsync never` was
+taken once during this work. It was not kept as a report, so only its shape is used
+here: most of the broker's time was inside system calls (the file write per record
+batch, and socket reads and writes); request decoding, checksum validation and the
+core's bookkeeping together were a small part.
+
+What the reports do hold is the broker's CPU time per million records produced: about a
+third of Kafka's in the head-to-head. Multiplied by the records per second of the same
+row it comes to roughly one core's worth of CPU while the producer runs, spread over
+the core's thread, the goroutines that read and write sockets, and the runtime. So it
+was not established whether the single-threaded core or the Java load tool limits this
+workload. An earlier version of this section said the broker used 40% of one core and
+that the client was therefore the limit; the CPU-time figures in the reports do not
+support that, and it is withdrawn. The three targets were met by the first measurement,
+before any optimisation.
+
+What the first measurement did show was a weakness in Ringlog's own default. With
+`--fsync always` it produced at a fifth of its `--fsync never` rate, and the reason was
+not the disk but the server: a connection's next request was not read until the
+previous one had been answered, so each request of a producer waited for its own fsync
+and group commit (2.4) never had more than one request to group.
+
+### 13.3 What was changed, and what was tried and dropped
+
+| Change | Kept? | Effect (median of 5 interleaved runs, before -> after) |
+|---|---|---|
+| **Produce pipelining.** Consecutive Produce requests of a connection are handed to the core together (up to 8 read ahead), so one sync covers several; every other request still waits for its predecessors to be answered, which is Kafka's per-connection ordering promise (section 10). | yes | see the README's optimisation table, generated from `reports/optimisation-pipelining.json` |
+| **One write per batch of events.** `Log.Append` collects record batches in memory and writes them to the segment with a single call at the end of the batch of events. Motivated by the profile (the write call per record batch was among its largest items). | no: kept on a side branch (`experiment/coalesced-writes`, commit 4060987), not merged | see the README's optimisation table, generated from `reports/optimisation-coalesced-writes.json` (the "after" binary was built from that branch commit, the "before" binary from main): the medians rose by a few per cent with overlapping ranges, and broker CPU per record stayed inside its own spread, on a machine that was not quiet. Whether that is noise or a small real gain (fewer write calls on a core thread that may be near its limit, 13.2) this benchmark cannot say. A gain that cannot be told from noise is not worth what merging it would cost: every piece of evidence in this repository (matrix, chaos test, simulator campaign, head-to-head) was gathered on a build without it, and a change to how the log is written would need all of it again. |
+
+Not attempted, with reasons: zero-copy fetch (`sendfile`), because the consumer test
+shows no gap to close (in the quiet runs both brokers were read at the same rate, which
+points at the tool) and it needs reference counting against retention (section 12);
+replication pipelining and the three-node comparison, which is the stretch goal: three
+Kafka JVMs beside the load tools on a 16 GB laptop that other work was sharing.
+
+### 13.4 What the comparison does not show
+
+The comparison is one partition, one producer, one consumer, on a Windows laptop, with
+Kafka confined to a 512 MiB heap, which handicaps it against its recommended settings. Each session measures `acks=1` first, on a freshly
+started broker, so Kafka's `acks=1` figure includes some of the JVM warming up (its
+`acks=all` figure, taken second, is a few per cent higher). Kafka is built to scale across cores, partitions and
+disks; Ringlog's core is one thread by design (2.3), and this workload never asks for
+more. A fair summary is that a single-threaded, single-file-per-partition broker in Go
+is in the same league as Kafka at small scale and far lighter to start and to keep
+running; it is not evidence about large clusters.
+
+## 14. Known limits of the current build (milestone 5)
+
+Stated here so that nobody has to discover them:
+
+- The container image, the compose file and the Kubernetes manifests have run only in
+  GitHub Actions (the development laptop has no Docker), Kubernetes only as a
+  single-node kind cluster. As of run 48057278539 (2026-12-08) their jobs had passed in
+  every run since they were added, eight runs (README footnote 25 lists them; 10.2).
+- A rolling restart on Kubernetes stalled acknowledgements for 73 s in the job's first
+  run; nothing was lost. The cause, peer links that kept a replaced pod's vanished
+  IP, is fixed, the test now fails past a 20 s gap, but that stall itself was never
+  reproduced on Kubernetes (10.2, BUILD_NOTES 26). No zero-downtime claim is made: a
+  leader's pod going away still costs an election and a client metadata refresh.
+- The `matrix` job's three-broker step lost a node at start-up in three runs; the
+  cause was never captured, and the port move made since is an untested guess. As of
+  run 48057278539 (2026-12-08) the step had passed in every run since (48003645539,
+  48006616289, 48009512786, 48014953942, 48053726547, 48057278539; in 48049307889 it did
+  not run), the first of them still on the old ports, so that is no proof (BUILD_NOTES 25).
+- The admin listener and the console have no authentication; the console's produce form
+  writes to any topic. Bind `--admin` to a private address.
+- The StatefulSet's cluster list names three pods: changing `replicas` is not supported.
+- The browser build of the simulator is about 6.9 MB (1.8 MB gzipped), and its calls are
+  synchronous: a long `run` holds the page's thread.
+
+- No transactions; their API keys are not advertised.
+- Cluster membership is static and every node replicates every partition (6.1): no
+  per-topic replica sets, no reassignment, no adding or removing nodes.
+- A follower that has fallen behind the leader's log start cannot be caught up (it needs
+  a snapshot install); it stays behind and the leader logs it.
+- The offsets log is compacted only in single-voter groups (6.6); in a cluster it grows.
+- The metadata log is never trimmed (no snapshots of the image).
+- Metadata responses list every node as in-sync: Ringlog commits by quorum and keeps
+  no ISR.
+- A deposed leader that has not noticed yet can serve Fetch and ListOffsets from its own,
+  possibly stale, high watermark. What it returns is committed data, never wrong data.
+  Where staleness would mislead a client (OffsetFetch, an offset reported out of range,
+  a sequence reported out of order) the answer waits for a quorum to confirm the
+  leadership (6.5).
+- Nodes talk to each other in plain TCP with no authentication: the peer port must not
+  be reachable by anything but the cluster.
+- The chaos test on the development machine kills processes. The variant with network
+  partitions between real processes (`scripts/chaos-partitions.sh`, iptables on Linux)
+  can only run in CI, on request. Every run of it is committed
+  (`reports/chaos-partitions-ci*.json`, the latest without a run number), and the README's
+  footnote 19 lists them, derived from those files: as of run 48057278539, five runs, all
+  passed.
+  Everything else known about partitions comes from the simulator.
+- Consumer groups: the classic protocol only; no static-membership semantics, no expiry
+  of old offsets, no DeleteGroups (section 7).
+- Topics are never created on demand: a Metadata request for an unknown topic gets
+  `UNKNOWN_TOPIC_OR_PARTITION`, as Kafka does with `auto.create.topics.enable=false`.
+- The broker does not decompress. Inside a compressed batch it validates nothing beyond
+  the header and checksum, and offset-by-timestamp and max-timestamp lookups resolve to
+  the batch (its first and last offset respectively), not the exact record (4.5).
+- No fetch sessions; ListOffsets up to v8; DescribeConfigs for topics only; five topic
+  configs (`retention.ms`, `retention.bytes`, `segment.bytes`, `max.message.bytes`,
+  `cleanup.policy=delete`), anything else is `INVALID_CONFIG`.
+- Retention never removes the active segment (Kafka rolls an expired active segment and
+  removes it).
+- No authentication, TLS, quotas or ACLs.
