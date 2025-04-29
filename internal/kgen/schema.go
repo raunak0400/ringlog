@@ -193,3 +193,154 @@ func (v vrange) cond(within vrange) string {
 	return "true"
 }
 
+func (v vrange) String() string {
+	switch {
+	case v.none:
+		return "none"
+	case v.hi == openEnded:
+		return fmt.Sprintf("%d+", v.lo)
+	case v.lo == v.hi:
+		return fmt.Sprintf("%d", v.lo)
+	}
+	return fmt.Sprintf("%d-%d", v.lo, v.hi)
+}
+
+// ---------------------------------------------------------------- model
+
+// Message is a resolved definition file.
+type Message struct {
+	File string
+	Own  bool // a Ringlog definition, not one of Apache Kafka's
+	// IsRecord marks a coordinator-key or coordinator-value definition; RecordType
+	// is the number Kafka writes in front of such a record's key.
+	IsRecord   bool
+	RecordType int16
+	Name       string
+	Kind       string // request, response, header, data
+	APIKey     int16  // -1 for headers and data
+	Valid      vrange
+	Flexible   vrange
+	Unstable   bool
+	Listen     []string
+	Root       *Struct
+	Structs    []*Struct // Root first, then nested structs in definition order
+}
+
+// Struct is one generated Go struct.
+type Struct struct {
+	GoName string
+	Fields []*Field
+}
+
+// Field is one field of a struct.
+type Field struct {
+	Name     string
+	About    string
+	Base     string  // primitive name, or "struct"
+	Array    bool    // []Base
+	Struct   *Struct // when Base == "struct"
+	Versions vrange  // already intersected with the message's valid versions
+	Nullable vrange
+	Tagged   vrange
+	Tag      uint32
+	HasTag   bool
+	Default  string // default text, meaningful when HasDef
+	HasDef   bool
+	FlexOver *vrange // per-field flexibleVersions override
+}
+
+var primitives = map[string]bool{
+	"bool": true, "int8": true, "int16": true, "uint16": true, "int32": true, "uint32": true,
+	"int64": true, "float64": true, "string": true, "uuid": true, "bytes": true, "records": true,
+}
+
+type resolver struct {
+	msg     *Message
+	fields  map[string][]rawField // struct name -> field list, from inline and common definitions
+	structs map[string]*Struct
+}
+
+func resolve(raw *rawMessage, file string) (*Message, error) {
+	valid, err := parseVersions(raw.ValidVersions)
+	if err != nil {
+		return nil, err
+	}
+	flex, err := parseVersions(raw.FlexibleVersions)
+	if err != nil {
+		return nil, err
+	}
+	m := &Message{File: file, Name: raw.Name, Kind: raw.Type, APIKey: -1, Valid: valid,
+		Flexible: flex, Unstable: raw.LatestVersionUnstable, Listen: raw.Listeners}
+	switch raw.Type {
+	case "request", "response":
+		if raw.APIKey == nil {
+			return nil, fmt.Errorf("%s without apiKey", raw.Type)
+		}
+		m.APIKey = *raw.APIKey
+	case "header", "data":
+	case "coordinator-key", "coordinator-value":
+		// Records of Kafka's group coordinator log. Their "apiKey" is the record
+		// type, which is written in front of the key.
+		if raw.APIKey == nil {
+			return nil, fmt.Errorf("%s without a record type", raw.Type)
+		}
+		m.RecordType, m.IsRecord = *raw.APIKey, true
+	default:
+		return nil, fmt.Errorf("unknown message type %q", raw.Type)
+	}
+	r := &resolver{msg: m, fields: map[string][]rawField{}, structs: map[string]*Struct{}}
+	for _, cs := range raw.CommonStructs {
+		r.fields[cs.Name] = cs.Fields
+	}
+	r.collect(raw.Fields)
+	for _, cs := range raw.CommonStructs {
+		r.collect(cs.Fields)
+	}
+	root := &Struct{GoName: raw.Name}
+	m.Root = root
+	m.Structs = append(m.Structs, root)
+	if root.Fields, err = r.resolveFields(raw.Fields); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// collect records inline struct definitions so that a later reference by bare name
+// (a field with a struct type but no "fields") can find them.
+func (r *resolver) collect(fields []rawField) {
+	for _, f := range fields {
+		base := strings.TrimPrefix(f.Type, "[]")
+		if !primitives[base] && len(f.Fields) > 0 {
+			if _, dup := r.fields[base]; !dup {
+				r.fields[base] = f.Fields
+			}
+		}
+		r.collect(f.Fields)
+	}
+}
+
+func (r *resolver) goName(structName string) string {
+	if strings.HasPrefix(structName, r.msg.Name) {
+		return structName
+	}
+	return r.msg.Name + structName
+}
+
+func (r *resolver) resolveStruct(name string) (*Struct, error) {
+	if s, ok := r.structs[name]; ok {
+		return s, nil
+	}
+	raw, ok := r.fields[name]
+	if !ok {
+		return nil, fmt.Errorf("struct type %q is used but never defined", name)
+	}
+	s := &Struct{GoName: r.goName(name)}
+	r.structs[name] = s
+	r.msg.Structs = append(r.msg.Structs, s)
+	var err error
+	if s.Fields, err = r.resolveFields(raw); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
