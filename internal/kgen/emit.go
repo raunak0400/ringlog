@@ -76,3 +76,111 @@ func (e *emitter) flexExpr(f *Field, inTag bool) string {
 	return "flex"
 }
 
+// defaultLit is the Go literal of the field's default value and whether it differs
+// from the Go zero value of the field's type.
+func defaultLit(f *Field) (lit string, nonZero bool, err error) {
+	isNull := f.HasDef && f.Default == "null"
+	switch {
+	case f.Array:
+		if !f.Nullable.none && !isNull {
+			return "[]" + elemType(f) + "{}", true, nil
+		}
+		return "nil", false, nil
+	case f.Base == "string":
+		text := ""
+		if f.HasDef && !isNull {
+			text = f.Default
+		}
+		if f.Nullable.none {
+			return strconv.Quote(text), text != "", nil
+		}
+		if isNull {
+			return "nil", false, nil
+		}
+		return "Str(" + strconv.Quote(text) + ")", true, nil
+	case isBytes(f):
+		if f.Base == "records" || isNull || f.Nullable.none {
+			return "nil", false, nil
+		}
+		return "[]byte{}", true, nil
+	case f.Base == "struct":
+		if f.Nullable.none {
+			return "", true, nil // handled by calling SetDefaults on the nested struct
+		}
+		if isNull {
+			return "nil", false, nil
+		}
+		return "", false, fmt.Errorf("nullable struct %s without a null default is not supported", f.Name)
+	case f.Base == "bool":
+		v := f.HasDef && strings.EqualFold(f.Default, "true")
+		return strconv.FormatBool(v), v, nil
+	case f.Base == "uuid":
+		if f.HasDef {
+			return "", false, fmt.Errorf("uuid default on %s is not supported", f.Name)
+		}
+		return "[16]byte{}", false, nil
+	case f.Base == "float64":
+		if !f.HasDef {
+			return "0", false, nil
+		}
+		v, err := strconv.ParseFloat(f.Default, 64)
+		return strconv.FormatFloat(v, 'g', -1, 64), v != 0, err
+	}
+	if !f.HasDef {
+		return "0", false, nil
+	}
+	if f.Base == "uint16" || f.Base == "uint32" {
+		v, err := strconv.ParseUint(f.Default, 0, 32)
+		return strconv.FormatUint(v, 10), v != 0, err
+	}
+	v, err := strconv.ParseInt(f.Default, 0, 64)
+	return strconv.FormatInt(v, 10), v != 0, err
+}
+
+// nonDefault is the Go condition "x differs from the field's default".
+func nonDefault(f *Field, x string) string {
+	isNull := f.HasDef && f.Default == "null"
+	lit, _, _ := defaultLit(f)
+	switch {
+	case f.Array || isBytes(f):
+		if f.Nullable.none {
+			return "len(" + x + ") != 0"
+		}
+		if isNull || f.Base == "records" {
+			return x + " != nil"
+		}
+		return "(" + x + " == nil || len(" + x + ") != 0)"
+	case f.Base == "string":
+		if f.Nullable.none {
+			return x + " != " + lit
+		}
+		if isNull {
+			return x + " != nil"
+		}
+		text := ""
+		if f.HasDef {
+			text = f.Default
+		}
+		return "(" + x + " == nil || *" + x + " != " + strconv.Quote(text) + ")"
+	case f.Base == "struct":
+		if f.Nullable.none {
+			return "!" + x + ".IsDefault()"
+		}
+		return x + " != nil"
+	case f.Base == "bool":
+		if lit == "true" {
+			return "!" + x
+		}
+		return x
+	case f.Base == "uuid":
+		return x + " != ([16]byte{})"
+	}
+	return x + " != " + lit
+}
+
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// ---------------------------------------------------------------- per-value code
+
