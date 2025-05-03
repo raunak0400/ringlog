@@ -184,3 +184,87 @@ func oneLine(s string) string {
 
 // ---------------------------------------------------------------- per-value code
 
+// encodeValue writes the code that encodes field f held in expression x. `within`
+// is the version range already established by enclosing conditions.
+func (e *emitter) encodeValue(f *Field, x string, within vrange, inTag bool) {
+	flex := e.flexExpr(f, inTag)
+	nc := f.Nullable.cond(within)
+	if f.Array {
+		loop := func() {
+			e.p("w.ArrayLen(%s, len(%s))", flex, x)
+			e.p("for i := range %s {", x)
+			switch {
+			case f.Base == "struct":
+				e.p("%s[i].Encode(w, version)", x)
+			case f.Base == "string":
+				e.p("w.String(%s, %s[i])", flex, x)
+			case isBytes(f):
+				e.p("w.Bytes(%s, %s[i])", flex, x)
+			default:
+				e.p("w.%s(%s[i])", rwName[f.Base], x)
+			}
+			e.p("}")
+		}
+		switch nc {
+		case "false":
+			loop()
+		case "true":
+			e.p("if %s == nil {", x)
+			e.p("w.ArrayLen(%s, -1)", flex)
+			e.p("} else {")
+			loop()
+			e.p("}")
+		default:
+			e.p("if %s == nil && %s {", x, nc)
+			e.p("w.ArrayLen(%s, -1)", flex)
+			e.p("} else {")
+			loop()
+			e.p("}")
+		}
+		return
+	}
+	switch {
+	case f.Base == "string":
+		switch {
+		case f.Nullable.none:
+			e.p("w.String(%s, %s)", flex, x)
+		case nc == "true":
+			e.p("w.NullableString(%s, %s)", flex, x)
+		case nc == "false":
+			e.p("w.String(%s, derefString(%s))", flex, x)
+		default:
+			e.p("if %s {", nc)
+			e.p("w.NullableString(%s, %s)", flex, x)
+			e.p("} else {")
+			e.p("w.String(%s, derefString(%s))", flex, x)
+			e.p("}")
+		}
+	case isBytes(f):
+		switch nc {
+		case "true":
+			e.p("w.NullableBytes(%s, %s)", flex, x)
+		case "false":
+			e.p("w.Bytes(%s, %s)", flex, x)
+		default:
+			e.p("if %s {", nc)
+			e.p("w.NullableBytes(%s, %s)", flex, x)
+			e.p("} else {")
+			e.p("w.Bytes(%s, %s)", flex, x)
+			e.p("}")
+		}
+	case f.Base == "struct":
+		if f.Nullable.none {
+			e.p("%s.Encode(w, version)", x)
+		} else {
+			e.p("if %s == nil {", x)
+			e.p("w.Int8(-1)")
+			e.p("} else {")
+			e.p("w.Int8(1)")
+			e.p("%s.Encode(w, version)", x)
+			e.p("}")
+		}
+	default:
+		e.p("w.%s(%s)", rwName[f.Base], x)
+	}
+}
+
