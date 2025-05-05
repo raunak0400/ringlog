@@ -268,3 +268,94 @@ func (e *emitter) encodeValue(f *Field, x string, within vrange, inTag bool) {
 	}
 }
 
+func (e *emitter) decodeValue(f *Field, x string, within vrange, inTag bool) {
+	flex := e.flexExpr(f, inTag)
+	nc := f.Nullable.cond(within)
+	if f.Array {
+		e.p("if n := r.ArrayLen(%s); n < 0 {", flex)
+		switch nc {
+		case "true":
+			e.p("%s = nil", x)
+		case "false":
+			e.p("r.Fail(\"null array in non-nullable field %s\")", f.Name)
+		default:
+			e.p("%s = nil", x)
+			e.p("if !(%s) {", nc)
+			e.p("r.Fail(\"null array in non-nullable field %s\")", f.Name)
+			e.p("}")
+		}
+		e.p("} else {")
+		e.p("%s = make([]%s, n)", x, elemType(f))
+		e.p("for i := range %s {", x)
+		switch {
+		case f.Base == "struct":
+			e.p("%s[i].Decode(r, version)", x)
+		case f.Base == "string":
+			e.p("%s[i] = r.String(%s)", x, flex)
+		case isBytes(f):
+			e.p("%s[i] = r.Bytes(%s)", x, flex)
+		default:
+			e.p("%s[i] = r.%s()", x, rwName[f.Base])
+		}
+		e.p("}")
+		e.p("}")
+		return
+	}
+	switch {
+	case f.Base == "string":
+		switch {
+		case f.Nullable.none:
+			e.p("%s = r.String(%s)", x, flex)
+		case nc == "true":
+			e.p("%s = r.NullableString(%s)", x, flex)
+		case nc == "false":
+			e.p("%s = Str(r.String(%s))", x, flex)
+		default:
+			e.p("if %s {", nc)
+			e.p("%s = r.NullableString(%s)", x, flex)
+			e.p("} else {")
+			e.p("%s = Str(r.String(%s))", x, flex)
+			e.p("}")
+		}
+	case isBytes(f):
+		switch nc {
+		case "true":
+			e.p("%s = r.NullableBytes(%s)", x, flex)
+		case "false":
+			e.p("%s = r.Bytes(%s)", x, flex)
+		default:
+			e.p("if %s {", nc)
+			e.p("%s = r.NullableBytes(%s)", x, flex)
+			e.p("} else {")
+			e.p("%s = r.Bytes(%s)", x, flex)
+			e.p("}")
+		}
+	case f.Base == "struct":
+		if f.Nullable.none {
+			e.p("%s.Decode(r, version)", x)
+		} else {
+			e.p("if r.Int8() < 0 {")
+			e.p("%s = nil", x)
+			e.p("} else {")
+			e.p("%s = new(%s)", x, f.Struct.GoName)
+			e.p("%s.Decode(r, version)", x)
+			e.p("}")
+		}
+	default:
+		e.p("%s = r.%s()", x, rwName[f.Base])
+	}
+}
+
+// ---------------------------------------------------------------- per-struct code
+
+func taggedFields(s *Struct) []*Field {
+	var out []*Field
+	for _, f := range s.Fields {
+		if f.HasTag {
+			out = append(out, f)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Tag < out[j].Tag })
+	return out
+}
+
