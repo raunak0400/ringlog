@@ -129,3 +129,63 @@ func SetBaseOffset(b []byte, offset int64) { binary.BigEndian.PutUint64(b[0:], u
 // SetLeaderEpoch rewrites the partition leader epoch in place. It is outside the CRC.
 func SetLeaderEpoch(b []byte, epoch int32) { binary.BigEndian.PutUint32(b[12:], uint32(epoch)) }
 
+// Validate checks that b is exactly one well-formed v2 batch: sizes agree, magic is
+// 2, the checksum matches, and the counts in the header are consistent. For an
+// uncompressed batch it also walks every record and checks that they fill the batch
+// exactly and carry offset deltas 0..n-1, as a producer's batch must. The inside of
+// a compressed batch is not inspected (see DESIGN.md 4.5).
+func Validate(b []byte) (Header, error) {
+	h, err := ParseHeader(b)
+	if err != nil {
+		return h, err
+	}
+	if h.Size() > len(b) {
+		return h, ErrShort
+	}
+	if h.Size() < len(b) {
+		return h, ErrTrailing
+	}
+	if h.Magic != 2 {
+		return h, ErrMagic
+	}
+	if !VerifyCRC(b) {
+		return h, ErrCRC
+	}
+	if h.RecordCount <= 0 || h.LastOffsetDelta != h.RecordCount-1 {
+		return h, fmt.Errorf("%w: %d records but last offset delta %d", ErrInvalid, h.RecordCount, h.LastOffsetDelta)
+	}
+	if h.Codec() > 4 {
+		return h, fmt.Errorf("%w: unknown compression codec %d", ErrInvalid, h.Codec())
+	}
+	if h.Codec() == 0 {
+		n := int32(0)
+		var bad error
+		err := EachRecord(b, func(r Record) bool {
+			if r.OffsetDelta != n {
+				bad = fmt.Errorf("%w: record %d has offset delta %d", ErrInvalid, n, r.OffsetDelta)
+				return false
+			}
+			n++
+			return true
+		})
+		if err == nil {
+			err = bad
+		}
+		if err != nil {
+			return h, err
+		}
+	}
+	return h, nil
+}
+
+// Record is one record of an uncompressed batch. Key and Value alias the batch.
+type Record struct {
+	OffsetDelta    int32
+	TimestampDelta int64
+	Key            []byte // nil when the key is null
+	Value          []byte // nil when the value is null
+	// Raw is the record exactly as encoded, length prefix included. Filter copies
+	// it, so that a kept record is carried over bit for bit.
+	Raw []byte
+}
+
