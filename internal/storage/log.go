@@ -370,3 +370,64 @@ func (l *Log) seek(s *segment, offset int64) (int64, error) {
 	return s.size, nil
 }
 
+// Read returns whole batches starting with the one that contains offset, up to
+// about maxBytes and never including a batch that reaches upTo or beyond (callers
+// pass the high watermark). At least one batch is returned if one is available,
+// even if it is larger than maxBytes, so a consumer can always make progress. A
+// nil result means there is nothing to read below upTo.
+func (l *Log) Read(offset int64, maxBytes int, upTo int64) ([]byte, error) {
+	if offset < l.Start() || offset > l.end {
+		return nil, ErrOutOfRange
+	}
+	upTo = min(upTo, l.end)
+	if offset >= upTo {
+		return nil, nil
+	}
+	for i := l.segmentFor(offset); i < len(l.segs); i++ {
+		s := l.segs[i]
+		if offset >= s.next {
+			continue // offset is at this segment's end: the data is in the next one
+		}
+		pos, err := l.seek(s, offset)
+		if err != nil {
+			return nil, err
+		}
+		if pos >= s.size {
+			continue // a compacted segment may hold nothing at or after offset
+		}
+		want := int64(max(maxBytes, record.HeaderSize))
+		buf := make([]byte, min(want, s.size-pos))
+		if _, err := s.file.ReadAt(buf, pos); err != nil {
+			return nil, err
+		}
+		// Keep whole batches that end below upTo.
+		n := 0
+		for n+record.HeaderSize <= len(buf) {
+			h, err := record.ParseHeader(buf[n:])
+			if err != nil {
+				return nil, fmt.Errorf("storage: bad batch header at %d in segment %d: %v", pos+int64(n), s.base, err)
+			}
+			if h.LastOffset() >= upTo {
+				break
+			}
+			if n+h.Size() > len(buf) {
+				if n == 0 {
+					// The first batch alone exceeds maxBytes: return it whole.
+					whole := make([]byte, h.Size())
+					if _, err := s.file.ReadAt(whole, pos); err != nil {
+						return nil, err
+					}
+					return whole, nil
+				}
+				break
+			}
+			n += h.Size()
+		}
+		if n == 0 {
+			return nil, nil
+		}
+		return buf[:n], nil
+	}
+	return nil, nil
+}
+
