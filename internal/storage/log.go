@@ -431,3 +431,230 @@ func (l *Log) Read(offset int64, maxBytes int, upTo int64) ([]byte, error) {
 	return nil, nil
 }
 
+// OffsetForTimestamp finds the first record below upTo whose timestamp is at or
+// after ts, returning its offset and timestamp. For an uncompressed batch the
+// answer is exact. For a compressed batch the broker does not look inside, and
+// answers with the batch's first offset and base timestamp (DESIGN.md 4.5).
+func (l *Log) OffsetForTimestamp(ts int64, upTo int64) (offset, timestamp int64, found bool, err error) {
+	upTo = min(upTo, l.end)
+	for _, s := range l.segs {
+		if s.maxTs < ts || s.size == 0 {
+			continue
+		}
+		// Every batch before the last index entry with a smaller max timestamp is
+		// too old; start the walk there.
+		start := s.base
+		i := sort.Search(len(s.times), func(i int) bool { return s.times[i].ts >= ts }) - 1
+		if i >= 0 {
+			start = s.base + int64(s.times[i].rel)
+		}
+		pos, err := l.seek(s, start)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		var hdr [record.HeaderSize]byte
+		for pos < s.size {
+			if _, err := s.file.ReadAt(hdr[:], pos); err != nil {
+				return 0, 0, false, err
+			}
+			h, err := record.ParseHeader(hdr[:])
+			if err != nil {
+				return 0, 0, false, err
+			}
+			if h.BaseOffset >= upTo {
+				return 0, 0, false, nil
+			}
+			if h.MaxTimestamp >= ts {
+				if h.Codec() != 0 {
+					return h.BaseOffset, h.BaseTimestamp, true, nil
+				}
+				batch := make([]byte, h.Size())
+				if _, err := s.file.ReadAt(batch, pos); err != nil {
+					return 0, 0, false, err
+				}
+				err = record.EachRecord(batch, func(r record.Record) bool {
+					if t := h.BaseTimestamp + r.TimestampDelta; t >= ts {
+						offset, timestamp, found = h.BaseOffset+int64(r.OffsetDelta), t, true
+						return false
+					}
+					return true
+				})
+				if err != nil {
+					return 0, 0, false, err
+				}
+				if found {
+					return offset, timestamp, offset < upTo, nil
+				}
+			}
+			pos += int64(h.Size())
+		}
+	}
+	return 0, 0, false, nil
+}
+
+// MaxTimestamp returns the largest record timestamp in the log and the offset of
+// the first record that carries it; found is false for an empty log. For a
+// compressed batch the broker does not look inside and answers with the batch's
+// last offset (DESIGN.md 4.5).
+func (l *Log) MaxTimestamp() (timestamp, offset int64, found bool, err error) {
+	timestamp = noTimestamp
+	var in *segment
+	for _, s := range l.segs {
+		if s.size > 0 && s.maxTs > timestamp {
+			timestamp, in, found = s.maxTs, s, true
+		}
+	}
+	if !found {
+		return noTimestamp, -1, false, nil
+	}
+	pos, err := l.seek(in, in.base+int64(in.maxTsRel))
+	if err != nil {
+		return 0, 0, false, err
+	}
+	var hdr [record.HeaderSize]byte
+	if _, err := in.file.ReadAt(hdr[:], pos); err != nil {
+		return 0, 0, false, err
+	}
+	h, err := record.ParseHeader(hdr[:])
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if h.Codec() != 0 {
+		return timestamp, h.LastOffset(), true, nil
+	}
+	batch := make([]byte, h.Size())
+	if _, err := in.file.ReadAt(batch, pos); err != nil {
+		return 0, 0, false, err
+	}
+	offset = h.LastOffset()
+	err = record.EachRecord(batch, func(r record.Record) bool {
+		if h.BaseTimestamp+r.TimestampDelta == timestamp {
+			offset = h.BaseOffset + int64(r.OffsetDelta)
+			return false
+		}
+		return true
+	})
+	return timestamp, offset, true, err
+}
+
+// ---------------------------------------------------------------- epochs
+
+// Epochs returns a copy of the epoch table.
+func (l *Log) Epochs() []EpochEntry { return append([]EpochEntry(nil), l.epochs...) }
+
+// LastEpoch is the newest epoch in the table, or -1 if the table is empty.
+func (l *Log) LastEpoch() int32 {
+	if len(l.epochs) == 0 {
+		return -1
+	}
+	return l.epochs[len(l.epochs)-1].Epoch
+}
+
+// StartEpoch records that a new leader epoch begins at the current log end and
+// makes that durable. The log is synced first, so the entry never points past what
+// is on disk: a crash must not be able to take away offsets below a recorded epoch
+// start, because the entry is itself a (zero-width) Raft entry that the node may
+// have acknowledged (DESIGN.md 6.2, 6.7).
+func (l *Log) StartEpoch(epoch int32) error {
+	if l.failed != nil {
+		return l.failed
+	}
+	if epoch <= l.LastEpoch() {
+		return fmt.Errorf("%w: %d after %d", ErrEpoch, epoch, l.LastEpoch())
+	}
+	if err := l.Sync(); err != nil {
+		return err
+	}
+	l.epochs = append(l.epochs, EpochEntry{epoch, l.end})
+	if err := l.writeEpochs(); err != nil {
+		return l.fail(err)
+	}
+	return nil
+}
+
+// EpochAt returns the epoch under which offset was (or would be) written: the last
+// table entry starting at or before it; -1 if there is none.
+func (l *Log) EpochAt(offset int64) int32 {
+	i := sort.Search(len(l.epochs), func(i int) bool { return l.epochs[i].Start > offset }) - 1
+	if i < 0 {
+		return -1
+	}
+	return l.epochs[i].Epoch
+}
+
+// EndOffsetFor answers Kafka's OffsetForLeaderEpoch question: the largest epoch at
+// or below the one asked for, and the offset at which that epoch ended (the start
+// of the next epoch, or the log end for the newest). Both are -1 if the log knows
+// no epoch that old.
+func (l *Log) EndOffsetFor(epoch int32) (int32, int64) {
+	i := sort.Search(len(l.epochs), func(i int) bool { return l.epochs[i].Epoch > epoch }) - 1
+	if i < 0 {
+		return -1, -1
+	}
+	if i == len(l.epochs)-1 {
+		return l.epochs[i].Epoch, l.end
+	}
+	return l.epochs[i].Epoch, l.epochs[i+1].Start
+}
+
+// LastPosition is the position of the whole log: its end offset and newest epoch
+// (-1 if no epoch was ever started). Raft elections compare these, epoch first.
+func (l *Log) LastPosition() (offset int64, epoch int32) { return l.end, l.LastEpoch() }
+
+// Holds reports whether the position (offset, epoch) is a cut of this log
+// (DESIGN.md 6.2): the epoch table has the epoch, and the epoch's range, from its
+// start to the start of the next epoch or the log end, includes the offset. Epoch
+// -1 names the cut before the first epoch entry. Only the epoch table and the log
+// end are consulted, never the bytes.
+func (l *Log) Holds(offset int64, epoch int32) bool {
+	if offset < 0 || offset > l.end {
+		return false
+	}
+	if epoch < 0 {
+		return len(l.epochs) == 0 || offset <= l.epochs[0].Start
+	}
+	i := sort.Search(len(l.epochs), func(i int) bool { return l.epochs[i].Epoch >= epoch })
+	if i == len(l.epochs) || l.epochs[i].Epoch != epoch {
+		return false
+	}
+	next := l.end
+	if i+1 < len(l.epochs) {
+		next = l.epochs[i+1].Start
+	}
+	return l.epochs[i].Start <= offset && offset <= next
+}
+
+// ---------------------------------------------------------------- truncate, retain, close
+
+// TruncateTo removes every batch at or after offset, which must be a batch
+// boundary, and every epoch entry that starts after it; entries that start exactly
+// at offset stay. Raft needs the stricter TruncateToPosition.
+func (l *Log) TruncateTo(offset int64) error {
+	if offset < 0 || offset > l.end {
+		return ErrOutOfRange
+	}
+	epoch := int32(-1)
+	for _, e := range l.epochs {
+		if e.Start <= offset {
+			epoch = e.Epoch
+		}
+	}
+	return l.truncate(offset, epoch)
+}
+
+// TruncateToPosition cuts the log back to the position (offset, epoch), which it
+// must hold: batches at or after offset go, and so does every epoch entry newer
+// than epoch, including entries that start exactly at offset (markers of leaders
+// whose entries are being removed). A follower uses it to drop a suffix that
+// conflicts with its leader's log.
+//
+// A truncation that removes batches is announced by a marker file before anything
+// is touched and finished by Open if a crash interrupts it, so a restarted node
+// sees either the log before or the log after, never something in between.
+func (l *Log) TruncateToPosition(offset int64, epoch int32) error {
+	if !l.Holds(offset, epoch) {
+		return fmt.Errorf("%w: the log does not hold position (%d, epoch %d)", ErrOutOfRange, offset, epoch)
+	}
+	return l.truncate(offset, epoch)
+}
+
