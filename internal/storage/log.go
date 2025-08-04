@@ -734,3 +734,204 @@ func (l *Log) truncate(offset int64, epoch int32) error {
 	return nil
 }
 
+// finishTruncation completes, at file level, a truncation that was announced by a
+// marker file and interrupted by a crash. It runs at the start of Open, before any
+// segment is trusted, and is safe to repeat.
+func finishTruncation(fs FS, dir string, names []string) error {
+	raw, err := ReadFile(fs, dir+"/"+truncateMarker)
+	if err != nil {
+		return err
+	}
+	var offset int64
+	var epoch int32
+	if _, err := fmt.Sscanf(string(raw), "%d %d", &offset, &epoch); err != nil {
+		return fmt.Errorf("storage: unreadable truncation marker in %s: %v", dir, err)
+	}
+	var bases []int64
+	have := map[string]bool{}
+	for _, n := range names {
+		have[n] = true
+		if strings.HasSuffix(n, logSuffix) && len(n) == segNameWidth+len(logSuffix) {
+			if b, err := strconv.ParseInt(strings.TrimSuffix(n, logSuffix), 10, 64); err == nil {
+				bases = append(bases, b)
+			}
+		}
+	}
+	sort.Slice(bases, func(i, j int) bool { return bases[i] < bases[j] })
+	remove := func(name string) error {
+		if !have[name] {
+			return nil
+		}
+		return fs.Remove(dir + "/" + name)
+	}
+	cut := int64(-1) // base of the segment that contains the cut
+	for i, base := range bases {
+		if base < offset || i == 0 {
+			cut = base
+			continue
+		}
+		for _, suffix := range []string{logSuffix, indexSuffix, timeSuffix} {
+			if err := remove(segName(base, suffix)); err != nil {
+				return err
+			}
+		}
+	}
+	if cut >= 0 {
+		// Walk the batch headers to the first batch at or beyond the cut (or the
+		// first thing that is not a batch) and end the file there. The segment
+		// becomes the active one, so Open's ordinary scan validates what is left.
+		f, err := fs.Open(dir+"/"+segName(cut, logSuffix), false)
+		if err != nil {
+			return err
+		}
+		size, err := f.Size()
+		pos := int64(0)
+		var hdr [record.HeaderSize]byte
+		for err == nil && pos+record.HeaderSize <= size {
+			if _, rerr := f.ReadAt(hdr[:], pos); rerr != nil {
+				err = rerr
+				break
+			}
+			h, perr := record.ParseHeader(hdr[:])
+			if perr != nil || h.BaseOffset >= offset || pos+int64(h.Size()) > size {
+				break
+			}
+			pos += int64(h.Size())
+		}
+		if err == nil {
+			err = f.Truncate(pos)
+		}
+		if err == nil {
+			err = f.Sync()
+		}
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return err
+		}
+		for _, suffix := range []string{indexSuffix, timeSuffix} {
+			if err := remove(segName(cut, suffix)); err != nil {
+				return err
+			}
+		}
+	}
+	// The epoch table: drop what the truncation meant to drop. A damaged table is
+	// left for Open to rebuild from the batches that remain.
+	l := &Log{fs: fs, dir: dir}
+	if intact, err := l.loadEpochs(); err != nil {
+		return err
+	} else if intact {
+		keep := len(l.epochs)
+		for keep > 0 && l.epochs[keep-1].Epoch > epoch {
+			keep--
+		}
+		if keep != len(l.epochs) {
+			l.epochs = l.epochs[:keep]
+			if err := l.writeEpochs(); err != nil {
+				return err
+			}
+		}
+	}
+	if err := fs.SyncDir(dir); err != nil {
+		return err
+	}
+	if err := fs.Remove(dir + "/" + truncateMarker); err != nil {
+		return err
+	}
+	return fs.SyncDir(dir)
+}
+
+func (l *Log) removeSegment(s *segment) error {
+	// Close before removing: Windows cannot delete an open file. Nothing here is
+	// memory-mapped, which is what makes Kafka itself fail at this step on Windows.
+	if err := s.file.Close(); err != nil {
+		return err
+	}
+	for _, suffix := range []string{logSuffix, indexSuffix, timeSuffix} {
+		if err := l.fs.Remove(l.path(segName(s.base, suffix))); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Retain applies the retention limits at wall-clock time nowMs: whole segments are
+// removed from the front while the log is over its size limit or the segment's
+// newest record is older than the time limit. The active segment and anything at
+// or above upTo (the high watermark) are never removed. It returns the number of
+// segments removed.
+func (l *Log) Retain(nowMs int64, upTo int64) (int, error) {
+	if l.failed != nil {
+		return 0, l.failed
+	}
+	removed := 0
+	total := l.Size()
+	for len(l.segs) > 1 {
+		s := l.segs[0]
+		if s.next > upTo {
+			break
+		}
+		tooBig := l.cfg.RetentionBytes >= 0 && total > l.cfg.RetentionBytes
+		tooOld := l.cfg.RetentionMs >= 0 && s.maxTs != noTimestamp && nowMs-s.maxTs > l.cfg.RetentionMs
+		if !tooBig && !tooOld {
+			break
+		}
+		if err := l.removeSegment(s); err != nil {
+			return removed, l.fail(err)
+		}
+		total -= s.size
+		l.segs = l.segs[1:]
+		removed++
+	}
+	if removed == 0 {
+		return 0, nil
+	}
+	// Epochs that ended before the new start collapse into the one in force there.
+	start := l.Start()
+	for len(l.epochs) > 1 && l.epochs[1].Start <= start {
+		l.epochs = l.epochs[1:]
+	}
+	if len(l.epochs) > 0 && l.epochs[0].Start < start {
+		l.epochs[0].Start = start
+	}
+	if err := l.writeEpochs(); err != nil {
+		return removed, l.fail(err)
+	}
+	return removed, l.fs.SyncDir(l.dir)
+}
+
+// Close syncs the log, writes the active segment's indexes and leaves a marker
+// that tells the next Open no recovery scan is needed.
+func (l *Log) Close() error {
+	var first error
+	if l.failed == nil {
+		if err := l.sealActive(); err != nil {
+			first = err
+		} else if err := WriteFileAtomic(l.fs, l.dir, cleanMarker, []byte("clean\n")); err != nil {
+			first = err
+		}
+	}
+	for _, s := range l.segs {
+		if err := s.file.Close(); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+// Abandon closes the file handles without syncing or marking the shutdown clean,
+// as a crash would. Tests and the simulator use it before reopening.
+func (l *Log) Abandon() {
+	for _, s := range l.segs {
+		s.file.Close()
+	}
+}
+
+// Delete closes the log and removes its directory.
+func (l *Log) Delete() error {
+	for _, s := range l.segs {
+		s.file.Close()
+	}
+	return l.fs.RemoveAll(l.dir)
+}
