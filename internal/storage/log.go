@@ -658,3 +658,79 @@ func (l *Log) TruncateToPosition(offset int64, epoch int32) error {
 	return l.truncate(offset, epoch)
 }
 
+func (l *Log) truncate(offset int64, epoch int32) error {
+	if l.failed != nil {
+		return l.failed
+	}
+	if offset < l.Start() || offset > l.end {
+		return ErrOutOfRange
+	}
+	keep := len(l.epochs)
+	for keep > 0 && l.epochs[keep-1].Epoch > epoch {
+		keep--
+	}
+	if offset == l.end {
+		if keep == len(l.epochs) {
+			return nil
+		}
+		l.epochs = l.epochs[:keep]
+		if err := l.writeEpochs(); err != nil {
+			return l.fail(err)
+		}
+		return nil
+	}
+	i := l.segmentFor(offset)
+	s := l.segs[i]
+	pos, err := l.seek(s, offset)
+	if err != nil {
+		return err
+	}
+	if pos < s.size {
+		var hdr [record.HeaderSize]byte
+		if _, err := s.file.ReadAt(hdr[:], pos); err != nil {
+			return err
+		}
+		if h, _ := record.ParseHeader(hdr[:]); h.BaseOffset < offset {
+			return ErrNotBoundary
+		}
+	}
+	// Removing segments and cutting a file are several disk operations, and a crash
+	// between them can leave a state that is no cut of any log (a shortened segment
+	// followed by later ones, which recovery would refuse). The intent is therefore
+	// made durable first; Open finishes a truncation it finds announced.
+	if err := WriteFileAtomic(l.fs, l.dir, truncateMarker, []byte(fmt.Sprintf("%d %d\n", offset, epoch))); err != nil {
+		return l.fail(err)
+	}
+	for _, dead := range l.segs[i+1:] {
+		if err := l.removeSegment(dead); err != nil {
+			return l.fail(err)
+		}
+	}
+	l.segs = l.segs[:i+1]
+	if err := s.file.Truncate(pos); err != nil {
+		return l.fail(err)
+	}
+	if err := l.rescan(s, pos); err != nil {
+		return l.fail(err)
+	}
+	if err := s.file.Sync(); err != nil {
+		return l.fail(err)
+	}
+	l.end = offset
+	l.synced = offset
+	l.epochs = l.epochs[:keep]
+	if err := l.writeEpochs(); err != nil {
+		return l.fail(err)
+	}
+	if err := l.fs.SyncDir(l.dir); err != nil {
+		return l.fail(err)
+	}
+	if err := l.fs.Remove(l.path(truncateMarker)); err != nil {
+		return l.fail(err)
+	}
+	if err := l.fs.SyncDir(l.dir); err != nil {
+		return l.fail(err)
+	}
+	return nil
+}
+
