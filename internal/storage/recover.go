@@ -219,3 +219,98 @@ func (l *Log) loadIndexes(s *segment, size int64) bool {
 	return true
 }
 
+// scan walks batches in s from byte position `from` up to `size` and returns the
+// position where valid data ends. With reindex it rebuilds the in-memory indexes
+// as it goes (from must then be 0); otherwise it only refreshes the tail state
+// (next offset, max timestamp, bytes since the last index entry).
+func (l *Log) scan(s *segment, from, size int64, checkCRC, reindex bool) (int64, error) {
+	pos := from
+	s.size = from
+	expect := s.base
+	if !reindex {
+		s.sinceIndex = 0
+		if len(s.index) > 0 {
+			expect = -1 // resuming mid-segment: the first batch's offset is taken as found
+		}
+	}
+	lastEpoch := int32(-1)
+	buf := make([]byte, min(int64(scanChunk), max(size-from, 0))) // no megabyte buffer for a small segment
+	bufPos, bufLen := int64(0), 0                                 // buf holds file bytes [bufPos, bufPos+bufLen)
+	need := func(n int) ([]byte, bool, error) {
+		if pos+int64(n) > size {
+			return nil, false, nil
+		}
+		if pos < bufPos || pos+int64(n) > bufPos+int64(bufLen) {
+			if n > len(buf) {
+				buf = make([]byte, n)
+			}
+			bufPos = pos
+			bufLen = int(min(int64(len(buf)), size-pos))
+			if _, err := s.file.ReadAt(buf[:bufLen], pos); err != nil {
+				return nil, false, err
+			}
+		}
+		return buf[pos-bufPos : pos-bufPos+int64(n)], true, nil
+	}
+	for pos < size {
+		hb, ok, err := need(record.HeaderSize)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			break
+		}
+		h, err := record.ParseHeader(hb)
+		if err != nil || h.Magic != 2 || h.Size() > l.cfg.MaxBatchBytes || h.LastOffsetDelta < 0 || h.RecordCount < 0 {
+			break
+		}
+		// The base offset and the leader epoch are the two fields the batch checksum
+		// does not cover, so they are checked against what the log itself knows:
+		// offsets are contiguous (or merely increasing, in a compacted log), and the
+		// epoch is the one the epoch table gives for that offset.
+		if expect >= 0 && (h.BaseOffset < expect || (h.BaseOffset != expect && !l.cfg.Compacted)) {
+			break
+		}
+		if checkCRC && l.epochsIntact && h.LeaderEpoch != l.EpochAt(h.BaseOffset) {
+			break
+		}
+		if h.LeaderEpoch < lastEpoch {
+			break // epochs never decrease along a log, with or without a table
+		}
+		lastEpoch = h.LeaderEpoch
+		batch, ok, err := need(h.Size())
+		if err != nil {
+			return 0, err
+		}
+		if !ok || (checkCRC && !record.VerifyCRC(batch)) {
+			break
+		}
+		if reindex {
+			s.note(h, pos, l.cfg.IndexIntervalBytes)
+		} else {
+			if h.MaxTimestamp > s.maxTs {
+				s.maxTs, s.maxTsRel = h.MaxTimestamp, uint32(h.LastOffset()-s.base)
+			}
+			s.sinceIndex += h.Size()
+			s.size = pos + int64(h.Size())
+			s.next = h.NextOffset()
+		}
+		pos += int64(h.Size())
+		expect = h.NextOffset()
+	}
+	return pos, nil
+}
+
+// rescan rebuilds a segment's in-memory state after its file was cut to size.
+func (l *Log) rescan(s *segment, size int64) error {
+	s.index, s.times, s.maxTs, s.next, s.size, s.sinceIndex = nil, nil, noTimestamp, s.base, 0, 0
+	valid, err := l.scan(s, 0, size, false, true)
+	if err != nil {
+		return err
+	}
+	if valid != size {
+		return fmt.Errorf("storage: segment %d does not parse after truncation to %d", s.base, size)
+	}
+	s.indexDirty = true
+	return nil
+}
