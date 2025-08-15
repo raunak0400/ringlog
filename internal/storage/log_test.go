@@ -192,3 +192,175 @@ func TestOffsetForTimestamp(t *testing.T) {
 	}
 }
 
+func TestEpochTable(t *testing.T) {
+	fs := NewMemFS()
+	noEpoch = true
+	defer func() { noEpoch = false }()
+	l := mustOpen(t, fs, smallConfig())
+	if l.LastEpoch() != -1 || l.EpochAt(0) != -1 {
+		t.Fatal("empty table")
+	}
+	if _, _, err := l.Append(batchOf(1, 1, 1, 10)); !errors.Is(err, ErrEpoch) {
+		t.Fatalf("append with no epoch started: %v", err)
+	}
+	add := func(n int, epoch int32) {
+		if l.LastEpoch() != epoch {
+			t.Fatalf("test expects epoch %d, log is in %d", epoch, l.LastEpoch())
+		}
+		for i := 0; i < n; i++ {
+			if _, _, err := l.Append(batchOf(1, 1, 1, 10)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(l.StartEpoch(1))
+	add(10, 1) // offsets 0..9
+	must(l.StartEpoch(3))
+	must(l.StartEpoch(4)) // epoch 3 is zero-width: a leader that wrote nothing
+	add(5, 4)             // offsets 10..14
+	if err := l.StartEpoch(4); !errors.Is(err, ErrEpoch) {
+		t.Fatalf("repeated epoch: %v", err)
+	}
+	for off, want := range map[int64]int32{0: 1, 9: 1, 10: 4, 14: 4} {
+		if got := l.EpochAt(off); got != want {
+			t.Errorf("EpochAt(%d) = %d, want %d", off, got, want)
+		}
+	}
+	type ans struct {
+		epoch int32
+		end   int64
+	}
+	for ask, want := range map[int32]ans{0: {-1, -1}, 1: {1, 10}, 2: {1, 10}, 3: {3, 10}, 4: {4, 15}, 9: {4, 15}} {
+		if e, end := l.EndOffsetFor(ask); (ans{e, end}) != want {
+			t.Errorf("EndOffsetFor(%d) = %d,%d want %+v", ask, e, end, want)
+		}
+	}
+	must(l.Close())
+	l = mustOpen(t, fs, smallConfig())
+	if got := l.Epochs(); len(got) != 3 || got[2] != (EpochEntry{4, 10}) {
+		t.Fatalf("epochs after reopen: %v", got)
+	}
+	// Truncating into epoch 1 drops the later epochs.
+	must(l.TruncateTo(6))
+	if l.End() != 6 || l.LastEpoch() != 1 {
+		t.Fatalf("after truncate: end %d epochs %v", l.End(), l.Epochs())
+	}
+	add(1, 1)
+	if base, _, _ := l.Append(batchOf(1, 1, 1, 10)); base != 7 {
+		t.Fatalf("append after truncate got offset %d", base)
+	}
+}
+
+func TestTruncateTo(t *testing.T) {
+	fs := NewMemFS()
+	l := mustOpen(t, fs, smallConfig())
+	var want [][]byte
+	for i := 0; i < 50; i++ {
+		b := batchOf(2, int64(i), byte(i), 100)
+		l.Append(b)
+		want = append(want, b)
+	}
+	if err := l.TruncateTo(31); !errors.Is(err, ErrNotBoundary) {
+		t.Fatalf("truncate inside a batch: %v", err)
+	}
+	for _, to := range []int64{60, 30, 30, 2, 0} {
+		if err := l.TruncateTo(to); err != nil {
+			t.Fatalf("TruncateTo(%d): %v", to, err)
+		}
+		got := readAll(t, l, l.End(), 1<<20)
+		if l.End() != to || len(got) != int(to/2) {
+			t.Fatalf("after TruncateTo(%d): end %d, %d batches", to, l.End(), len(got))
+		}
+		for i := range got {
+			if !bytes.Equal(got[i], want[i]) {
+				t.Fatalf("batch %d changed", i)
+			}
+		}
+	}
+	// The log is usable after truncating to empty, and survives a reopen.
+	l.Append(batchOf(3, 9, 9, 10))
+	l.Close()
+	l = mustOpen(t, fs, smallConfig())
+	if l.End() != 3 || l.Start() != 0 {
+		t.Fatalf("reopen after truncate: %d..%d", l.Start(), l.End())
+	}
+}
+
+func TestRetention(t *testing.T) {
+	fs := NewMemFS()
+	cfg := smallConfig()
+	cfg.RetentionBytes = 5000
+	cfg.RetentionMs = -1
+	l := mustOpen(t, fs, cfg)
+	for i := 0; i < 100; i++ {
+		if i == 50 {
+			l.Sync()
+			l.StartEpoch(1)
+		}
+		l.Append(batchOf(1, int64(1000*i), byte(i), 150))
+	}
+	before := l.Segments()
+	// Nothing above the bound may go, even though the log is over its size limit.
+	if n, err := l.Retain(0, 0); n != 0 || err != nil {
+		t.Fatalf("retention removed %d segments above the high watermark (%v)", n, err)
+	}
+	n, err := l.Retain(0, l.End())
+	if err != nil || n == 0 || l.Segments() != before-n {
+		t.Fatalf("size retention: removed %d (%v)", n, err)
+	}
+	if l.Size() > cfg.RetentionBytes+cfg.SegmentBytes || l.Start() == 0 {
+		t.Fatalf("after size retention: size %d start %d", l.Size(), l.Start())
+	}
+	if _, err := l.Read(0, 10, l.End()); !errors.Is(err, ErrOutOfRange) {
+		t.Fatalf("read below the log start: %v", err)
+	}
+	if b, err := l.Read(l.Start(), 10, l.End()); err != nil || b == nil {
+		t.Fatalf("read at the log start: %v", err)
+	}
+	if e := l.Epochs(); e[0].Start < l.Start() && len(e) > 1 {
+		t.Fatalf("epoch table still points below the log start: %v (start %d)", e, l.Start())
+	}
+	// Time retention: everything older than 20 s before "now" goes, except the active segment.
+	l.cfg.RetentionBytes, l.cfg.RetentionMs = -1, 20_000
+	if _, err := l.Retain(99_000+1, l.End()); err != nil {
+		t.Fatal(err)
+	}
+	if off, _, found, _ := l.OffsetForTimestamp(0, l.End()); !found || off != l.Start() {
+		t.Fatalf("first offset after time retention: %d (start %d)", off, l.Start())
+	}
+	first, _ := l.Read(l.Start(), 1, l.End())
+	h, _ := record.ParseHeader(first)
+	if h.MaxTimestamp < 99_000-20_000-int64(cfg.SegmentBytes/150)*1000 {
+		t.Fatalf("time retention kept a batch from t=%d", h.MaxTimestamp)
+	}
+	start, end := l.Start(), l.End()
+	l.Close()
+	l = mustOpen(t, fs, cfg)
+	if l.Start() != start || l.End() != end {
+		t.Fatalf("reopen after retention: %d..%d, want %d..%d", l.Start(), l.End(), start, end)
+	}
+}
+
+func TestDiskErrorsFailTheLog(t *testing.T) {
+	fs := NewMemFS()
+	l := mustOpen(t, fs, smallConfig())
+	l.Append(batchOf(1, 1, 1, 10))
+	fs.FailSyncs = true
+	if err := l.Sync(); !errors.Is(err, ErrFailed) {
+		t.Fatalf("sync error not surfaced: %v", err)
+	}
+	if l.Synced() != 0 {
+		t.Fatal("a failed sync advanced the durable offset")
+	}
+	fs.FailSyncs = false
+	if _, _, err := l.Append(batchOf(1, 1, 1, 10)); !errors.Is(err, ErrFailed) {
+		t.Fatalf("append after failure: %v", err)
+	}
+}
+
