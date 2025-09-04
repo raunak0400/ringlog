@@ -94,3 +94,115 @@ type Config struct {
 	TestPlantNoReadBarrier bool
 }
 
+// DefaultConfig returns the defaults the real server starts from.
+func DefaultConfig() Config {
+	return Config{
+		NodeID:            1,
+		AdvertisedHost:    "127.0.0.1",
+		AdvertisedPort:    9092,
+		Fsync:             FsyncAlways,
+		FsyncIntervalMs:   1000,
+		Log:               storage.DefaultConfig(),
+		DefaultPartitions: 1,
+		MaxMessageBytes:   1048588, // Kafka's default max.message.bytes
+		RetentionCheckMs:  300_000,
+		// Kafka's defaults, except the partition count (Kafka: 50), which here costs
+		// a directory and an fsync per partition at every start.
+		OffsetsPartitions:            8,
+		GroupInitialRebalanceDelayMs: 3000,
+		GroupMinSessionMs:            6000,
+		GroupMaxSessionMs:            1_800_000,
+		ElectionTimeoutMs:            1000,
+		HeartbeatMs:                  100,
+	}
+}
+
+// Node is one broker's entire decision-making state.
+type Node struct {
+	cfg       Config
+	fs        storage.FS
+	rnd       *Rand
+	now       Time
+	started   bool
+	clusterID string
+	boots     uint64  // how many times this node has started: its incarnation
+	voters    []int32 // every node's id, sorted; the voters of every group
+	quorum    int
+
+	meta     metadata
+	metaPart *partition
+
+	out    []Output
+	dirty  []*partition // appended to since the last EndBatch, in first-touch order
+	timers timerHeap
+	seq    uint64
+	conns  map[ConnID][]*pendingOp // the requests each connection has parked, oldest first
+	pids   pidAllocator
+	coord  coordinator
+
+	Stats Stats
+	// Failures lists every partition this node has declared failed, with the
+	// reason. Tests and the simulator read it: a node refusing to do something
+	// unsafe (truncating below its high watermark) shows up here.
+	Failures []string
+}
+
+// Stats are counters for tests, logs and (M5) metrics. They never influence behaviour.
+type Stats struct {
+	Requests, Responses    uint64
+	BatchesReplicated      uint64 // batches appended as a follower
+	Truncations            uint64 // conflicting suffixes removed as a follower
+	BatchesAppended        uint64
+	BytesAppended          uint64
+	Syncs                  uint64
+	FetchesParked          uint64
+	SegmentsRetentionFreed uint64
+}
+
+// New creates a node over a disk. Nothing is read or written until Start.
+func New(cfg Config, fs storage.FS) *Node {
+	n := &Node{cfg: cfg, fs: fs, rnd: NewRand(cfg.Seed), conns: map[ConnID][]*pendingOp{}}
+	for _, p := range cfg.Peers {
+		n.voters = append(n.voters, p.ID)
+	}
+	if len(n.voters) == 0 {
+		n.voters = []int32{cfg.NodeID}
+	}
+	sort.Slice(n.voters, func(i, j int) bool { return n.voters[i] < n.voters[j] })
+	n.quorum = len(n.voters)/2 + 1
+	if n.cfg.ElectionTimeoutMs <= 0 {
+		n.cfg.ElectionTimeoutMs = 1000
+	}
+	if n.cfg.HeartbeatMs <= 0 {
+		n.cfg.HeartbeatMs = 100
+	}
+	if n.cfg.MaxAppendBytes <= 0 {
+		n.cfg.MaxAppendBytes = 1 << 20
+	}
+	return n
+}
+
+// peerAddr returns the client-facing address of a node of the cluster.
+func (n *Node) peerAddr(id int32) (string, int32, bool) {
+	if id == n.cfg.NodeID && len(n.cfg.Peers) == 0 {
+		return n.cfg.AdvertisedHost, n.cfg.AdvertisedPort, true
+	}
+	for _, p := range n.cfg.Peers {
+		if p.ID == id {
+			return p.Host, p.Port, true
+		}
+	}
+	return "", -1, false
+}
+
+func (n *Node) logf(format string, args ...any) {
+	if n.cfg.Logf != nil {
+		n.cfg.Logf(format, args...)
+	}
+}
+
+// ClusterID returns the cluster id (valid after Start).
+func (n *Node) ClusterID() string { return n.clusterID }
+
+const nodeFile = "node"
+
