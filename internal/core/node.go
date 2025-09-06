@@ -206,3 +206,253 @@ func (n *Node) ClusterID() string { return n.clusterID }
 
 const nodeFile = "node"
 
+// Start recovers the node from its disk: the node identity, the metadata log, and
+// every partition log of every topic the metadata says exists. It must be called
+// once, before any event.
+func (n *Node) Start(now Time) error {
+	n.now = now
+	if err := n.fs.MkdirAll("topics"); err != nil {
+		return err
+	}
+	if err := n.fs.SyncDir(""); err != nil {
+		return err
+	}
+	raw, err := storage.ReadFile(n.fs, nodeFile)
+	if err != nil {
+		return err
+	}
+	boots := uint64(0)
+	if raw != nil {
+		// The cluster id is not here: it is a record in the metadata log, so that
+		// every node of a cluster learns the same one (DESIGN.md 6.5).
+		for _, line := range strings.Split(string(raw), "\n") {
+			k, v, _ := strings.Cut(line, "=")
+			switch k {
+			case "node_id":
+				if v != fmt.Sprint(n.cfg.NodeID) {
+					return fmt.Errorf("data directory belongs to node %s, not node %d", v, n.cfg.NodeID)
+				}
+			case "boots":
+				boots, _ = strconv.ParseUint(v, 10, 64)
+			}
+		}
+		if boots == 0 {
+			return fmt.Errorf("data directory has a damaged %q file", nodeFile)
+		}
+	}
+	if len(n.voters) > 1 {
+		found := false
+		for _, v := range n.voters {
+			found = found || v == n.cfg.NodeID
+		}
+		if !found {
+			return fmt.Errorf("node %d is not in its own cluster list %v", n.cfg.NodeID, n.voters)
+		}
+	}
+	// Each start is a new incarnation with its own random stream. Seeding from the
+	// configured seed alone would replay the same stream after every restart, and
+	// with it the same "random" topic ids. The boot count is made durable before
+	// the stream is used.
+	boots++
+	n.boots = boots
+	text := fmt.Sprintf("ringlog-node 2\nnode_id=%d\nboots=%d\n", n.cfg.NodeID, boots)
+	if err := storage.WriteFileAtomic(n.fs, "", nodeFile, []byte(text)); err != nil {
+		return err
+	}
+	n.rnd = NewRand(n.cfg.Seed ^ (boots * 0x9e3779b97f4a7c15))
+	if err := n.startMetadata(); err != nil {
+		return err
+	}
+	n.schedule(n.cfg.RetentionCheckMs*Millisecond, n.runRetention)
+	if n.cfg.Fsync == FsyncInterval {
+		n.schedule(n.cfg.FsyncIntervalMs*Millisecond, n.runIntervalSync)
+	}
+	if len(n.voters) > 1 {
+		n.schedule(n.cfg.HeartbeatMs*Millisecond, n.runHeartbeats)
+	}
+	n.started = true
+	// Whatever start-up itself proposed (a single node naming its cluster) is
+	// committed before the first event.
+	n.EndBatch(now)
+	return nil
+}
+
+// Handle processes one event at the given time. Effects on other parties are
+// buffered as outputs; appended data becomes durable, and what waits on that is
+// completed, in EndBatch.
+func (n *Node) Handle(now Time, ev Event) {
+	n.now = now
+	n.fireTimers()
+	switch e := ev.(type) {
+	case *Request:
+		n.Stats.Requests++
+		n.dispatch(e)
+	case ConnClosed:
+		for _, op := range n.conns[e.Conn] {
+			op.cancel()
+		}
+		delete(n.conns, e.Conn)
+	case *PeerMessage:
+		n.handlePeer(e)
+	case Tick:
+	}
+}
+
+// EndBatch is the group-commit point (DESIGN.md 2.4). The host calls it after
+// handling every event that was ready. Each log appended to since the last call is
+// synced once (under FsyncAlways), high watermarks advance, and the produce and
+// fetch requests waiting on that are answered.
+func (n *Node) EndBatch(now Time) {
+	n.now = now
+	// Committing the metadata log can create or delete partitions but never
+	// appends to one, so the list cannot grow under this loop.
+	for i := 0; i < len(n.dirty); i++ {
+		n.dirty[i].commit()
+	}
+	n.dirty = n.dirty[:0]
+}
+
+// TakeOutputs returns the outputs produced since the last call.
+func (n *Node) TakeOutputs() []Output {
+	out := n.out
+	n.out = nil
+	return out
+}
+
+// NextDeadline returns the Mono time at which the node next needs an event (a
+// Tick will do), and false if nothing is scheduled.
+func (n *Node) NextDeadline() (int64, bool) {
+	for len(n.timers) > 0 && n.timers[0].cancelled {
+		heap.Pop(&n.timers)
+	}
+	if len(n.timers) == 0 {
+		return 0, false
+	}
+	return n.timers[0].at, true
+}
+
+// Shutdown closes every log cleanly, so the next Start needs no recovery scan.
+func (n *Node) Shutdown() error {
+	var first error
+	for _, p := range n.allPartitions() {
+		if p.log != nil && !p.deleted {
+			if err := p.log.Close(); err != nil && first == nil {
+				first = err
+			}
+		}
+	}
+	return first
+}
+
+// Abandon drops every file handle without syncing, as a crash would. Tests and
+// the simulator call it before starting a new Node on the same disk.
+func (n *Node) Abandon() {
+	for _, p := range n.allPartitions() {
+		if p.log != nil && !p.deleted {
+			p.log.Abandon()
+		}
+	}
+}
+
+// allPartitions lists the metadata partition and every topic partition, in a
+// fixed order (topic creation order, then partition index).
+func (n *Node) allPartitions() []*partition {
+	var out []*partition
+	if n.metaPart != nil {
+		out = append(out, n.metaPart)
+	}
+	for _, t := range n.meta.topics {
+		out = append(out, t.parts...)
+	}
+	return out
+}
+
+// reply queues a response to a request.
+func (n *Node) reply(req *Request, body kmsg.Message) {
+	n.Stats.Responses++
+	n.out = append(n.out, Output{Conn: req.Conn, Kind: Respond, Key: req.Key, Version: req.Version,
+		CorrelationID: req.CorrelationID, Body: body})
+}
+
+// release tells the host a request is finished without a response.
+func (n *Node) release(req *Request) {
+	n.out = append(n.out, Output{Conn: req.Conn, Kind: Release, Key: req.Key, Version: req.Version,
+		CorrelationID: req.CorrelationID})
+}
+
+// ---------------------------------------------------------------- timers
+
+// timer is a scheduled callback. Timers fire in (time, creation order), so two
+// timers due at the same instant always fire in the same order.
+type timer struct {
+	at        int64
+	seq       uint64
+	fire      func()
+	cancelled bool
+}
+
+type timerHeap []*timer
+
+func (h timerHeap) Len() int { return len(h) }
+func (h timerHeap) Less(i, j int) bool {
+	if h[i].at != h[j].at {
+		return h[i].at < h[j].at
+	}
+	return h[i].seq < h[j].seq
+}
+func (h timerHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *timerHeap) Push(x any)   { *h = append(*h, x.(*timer)) }
+func (h *timerHeap) Pop() any {
+	old := *h
+	t := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return t
+}
+
+// schedule arranges for fire to run once `after` Mono units from now.
+func (n *Node) schedule(after int64, fire func()) *timer {
+	n.seq++
+	t := &timer{at: n.now.Mono + after, seq: n.seq, fire: fire}
+	heap.Push(&n.timers, t)
+	return t
+}
+
+func (n *Node) fireTimers() {
+	for len(n.timers) > 0 && (n.timers[0].cancelled || n.timers[0].at <= n.now.Mono) {
+		t := heap.Pop(&n.timers).(*timer)
+		if !t.cancelled {
+			t.fire()
+		}
+	}
+}
+
+func (n *Node) runRetention() {
+	for _, p := range n.allPartitions() {
+		if p.topic == nil || p.failed || p.deleted {
+			continue
+		}
+		removed, err := p.log.Retain(n.now.Wall, p.hw)
+		if err != nil {
+			p.fail(err)
+			continue
+		}
+		if removed > 0 {
+			n.Stats.SegmentsRetentionFreed += uint64(removed)
+			n.logf("retention removed %d segment(s) of %s-%d; log now starts at %d", removed, p.topic.name, p.index, p.log.Start())
+		}
+	}
+	n.compactOffsets()
+	n.schedule(n.cfg.RetentionCheckMs*Millisecond, n.runRetention)
+}
+
+func (n *Node) runIntervalSync() {
+	for _, p := range n.allPartitions() {
+		if !p.failed && !p.deleted && p.log.Synced() < p.log.End() {
+			if err := p.log.Sync(); err != nil {
+				p.fail(err)
+			}
+			n.Stats.Syncs++
+		}
+	}
+	n.schedule(n.cfg.FsyncIntervalMs*Millisecond, n.runIntervalSync)
+}
