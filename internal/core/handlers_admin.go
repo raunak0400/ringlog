@@ -439,3 +439,128 @@ func contains(list []string, s string) bool {
 	return false
 }
 
+func (n *Node) handleDescribeTopicPartitions(req *Request) {
+	body := req.Body.(*kmsg.DescribeTopicPartitionsRequest)
+	resp := &kmsg.DescribeTopicPartitionsResponse{}
+	resp.SetDefaults()
+	resp.Topics = []kmsg.DescribeTopicPartitionsResponseTopic{}
+	// The request lists topics in name order and may resume from a cursor; the
+	// response is cut after ResponsePartitionLimit partitions with a cursor to
+	// resume from.
+	limit := int(body.ResponsePartitionLimit)
+	if limit <= 0 {
+		limit = 2000
+	}
+	names := make([]string, 0, len(body.Topics))
+	for _, t := range body.Topics {
+		names = append(names, t.Name)
+	}
+	if len(body.Topics) == 0 {
+		for _, t := range n.meta.topics {
+			names = append(names, t.name)
+		}
+	}
+	sort.Strings(names)
+	emitted := 0
+	for _, name := range names {
+		firstPartition := int32(0)
+		if c := body.Cursor; c != nil {
+			if name < c.TopicName {
+				continue
+			}
+			if name == c.TopicName {
+				firstPartition = c.PartitionIndex
+			}
+		}
+		var out kmsg.DescribeTopicPartitionsResponseTopic
+		out.SetDefaults()
+		out.Name = kmsg.Str(name)
+		out.Partitions = []kmsg.DescribeTopicPartitionsResponsePartition{}
+		out.TopicAuthorizedOperations = noAuthorizedOperations
+		t := n.meta.byName[name]
+		if t == nil {
+			out.ErrorCode = errUnknownTopicOrPartition
+			resp.Topics = append(resp.Topics, out)
+			continue
+		}
+		out.TopicId = t.id
+		for _, p := range t.parts {
+			if p.index < firstPartition {
+				continue
+			}
+			if emitted == limit {
+				resp.NextCursor = &kmsg.DescribeTopicPartitionsResponseCursor{TopicName: name, PartitionIndex: p.index}
+				break
+			}
+			var dp kmsg.DescribeTopicPartitionsResponsePartition
+			dp.SetDefaults()
+			dp.PartitionIndex, dp.LeaderId, dp.LeaderEpoch = p.index, p.leaderID(), p.epoch
+			dp.ReplicaNodes, dp.IsrNodes, dp.OfflineReplicas = n.replicas(), n.replicas(), []int32{}
+			if dp.LeaderId < 0 {
+				dp.ErrorCode = errLeaderNotAvailable
+			}
+			dp.EligibleLeaderReplicas, dp.LastKnownElr = []int32{}, []int32{}
+			out.Partitions = append(out.Partitions, dp)
+			emitted++
+		}
+		resp.Topics = append(resp.Topics, out)
+		if resp.NextCursor != nil {
+			break
+		}
+	}
+	n.reply(req, resp)
+}
+
+// coordinatorOf names the node that coordinates a group: the leader of the offsets
+// partition the group id hashes to. With one node that is this node even before
+// the offsets topic exists; in a cluster the topic is created on first demand and
+// the client is told to ask again until its partitions have leaders.
+func (n *Node) coordinatorOf(group string) (id int32, host string, port int32, code int16) {
+	if len(n.voters) == 1 {
+		return n.cfg.NodeID, n.cfg.AdvertisedHost, n.cfg.AdvertisedPort, errNone
+	}
+	p := n.groupPartition(group)
+	if p == nil {
+		n.ensureOffsetsTopic(func(int16) {})
+		return -1, "", -1, errCoordinatorNotAvailable
+	}
+	leader := p.leaderID()
+	if h, pt, ok := n.peerAddr(leader); ok && leader >= 0 {
+		return leader, h, pt, errNone
+	}
+	return -1, "", -1, errCoordinatorNotAvailable
+}
+
+// handleFindCoordinator names the coordinator of a consumer group (coordinatorOf).
+// Transaction and share-group coordinators do not exist
+// in Ringlog, and asking for one is answered with UNSUPPORTED_VERSION, the
+// protocol's "this broker does not have that feature".
+func (n *Node) handleFindCoordinator(req *Request) {
+	body := req.Body.(*kmsg.FindCoordinatorRequest)
+	resp := &kmsg.FindCoordinatorResponse{}
+	resp.SetDefaults()
+	const keyTypeGroup = 0
+	code, msg := errNone, (*string)(nil)
+	if body.KeyType != keyTypeGroup {
+		code, msg = errUnsupportedVersion, kmsg.Str("Ringlog has consumer-group coordinators only.")
+	}
+	if req.Version >= 4 {
+		resp.Coordinators = make([]kmsg.FindCoordinatorResponseCoordinator, len(body.CoordinatorKeys))
+		for i, key := range body.CoordinatorKeys {
+			c := &resp.Coordinators[i]
+			c.SetDefaults()
+			c.Key, c.ErrorCode, c.ErrorMessage = key, code, msg
+			c.NodeId, c.Host, c.Port = -1, "", -1
+			if code == errNone {
+				c.NodeId, c.Host, c.Port, c.ErrorCode = n.coordinatorOf(key)
+			}
+		}
+	} else {
+		resp.ErrorCode, resp.ErrorMessage = code, msg
+		resp.NodeId, resp.Host, resp.Port = -1, "", -1
+		if code == errNone {
+			resp.NodeId, resp.Host, resp.Port, resp.ErrorCode = n.coordinatorOf(body.Key)
+		}
+	}
+	n.reply(req, resp)
+}
