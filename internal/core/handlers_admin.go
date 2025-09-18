@@ -273,3 +273,169 @@ func (n *Node) settle(op *pendingOp, resp kmsg.Message, timeoutMs int64, onTimeo
 	n.park(op, timeoutMs, onTimeout)
 }
 
+func (n *Node) handleDeleteTopics(req *Request) {
+	body := req.Body.(*kmsg.DeleteTopicsRequest)
+	resp := &kmsg.DeleteTopicsResponse{}
+	resp.SetDefaults()
+	type target struct {
+		name *string
+		id   [16]byte
+	}
+	var targets []target
+	if req.Version >= 6 {
+		for _, t := range body.Topics {
+			targets = append(targets, target{t.Name, t.TopicId})
+		}
+	} else {
+		for i := range body.TopicNames {
+			targets = append(targets, target{name: &body.TopicNames[i]})
+		}
+	}
+	resp.Responses = make([]kmsg.DeleteTopicsResponseDeletableTopicResult, len(targets))
+	op := &pendingOp{n: n, req: req}
+	deleting := map[[16]byte]bool{}
+	for i, tg := range targets {
+		out := &resp.Responses[i]
+		out.SetDefaults()
+		out.Name, out.TopicId = tg.name, tg.id
+		var t *topic
+		if tg.name != nil {
+			if t = n.meta.byName[*tg.name]; t == nil {
+				out.ErrorCode = errUnknownTopicOrPartition
+				out.ErrorMessage = kmsg.Str("This server does not host this topic-partition.")
+			}
+		} else if t = n.meta.byID[tg.id]; t == nil {
+			out.ErrorCode = errUnknownTopicID
+			out.ErrorMessage = kmsg.Str("This server does not host this topic ID.")
+		}
+		if !n.isController() {
+			out.ErrorCode, out.ErrorMessage = errNotController, kmsg.Str("This node is not the metadata leader.")
+			continue
+		}
+		if t == nil {
+			continue
+		}
+		out.Name, out.TopicId = kmsg.Str(t.name), t.id
+		if t.internal {
+			out.ErrorCode, out.ErrorMessage = errInvalidTopic, kmsg.Str("The offsets topic cannot be deleted.")
+			continue
+		}
+		if deleting[t.id] {
+			out.ErrorCode, out.ErrorMessage = errInvalidRequest, kmsg.Str("Duplicate topic in request.")
+			continue
+		}
+		deleting[t.id] = true
+		op.waiting++
+		n.propose(recTopicDeleted, &kmsg.MetaTopicDeleted{TopicId: t.id, Name: t.name}, func(code int16) {
+			if code == errUnknownTopicID {
+				code = errUnknownTopicOrPartition // deleted by an earlier record
+			}
+			out.ErrorCode = code
+			op.waiting--
+			if op.waiting == 0 {
+				n.finish(op, resp)
+			}
+		})
+	}
+	n.settle(op, resp, int64(body.TimeoutMs), func() {
+		for i := range resp.Responses {
+			if resp.Responses[i].ErrorCode == errNone && n.meta.byID[resp.Responses[i].TopicId] != nil {
+				resp.Responses[i].ErrorCode = errRequestTimedOut
+			}
+		}
+		n.finish(op, resp)
+	})
+}
+
+func (n *Node) handleDescribeCluster(req *Request) {
+	body := req.Body.(*kmsg.DescribeClusterRequest)
+	resp := &kmsg.DescribeClusterResponse{}
+	resp.SetDefaults()
+	resp.EndpointType = body.EndpointType
+	if body.EndpointType != 1 { // 1 = brokers; controllers are a KRaft concept Ringlog does not expose
+		resp.ErrorCode = errInvalidRequest
+		resp.ErrorMessage = kmsg.Str("Only the broker endpoint type is supported.")
+		n.reply(req, resp)
+		return
+	}
+	resp.ClusterId = n.clusterID
+	resp.ControllerId = n.controllerID()
+	resp.Brokers = []kmsg.DescribeClusterResponseDescribeClusterBroker{}
+	for _, b := range n.brokers() {
+		resp.Brokers = append(resp.Brokers, kmsg.DescribeClusterResponseDescribeClusterBroker{BrokerId: b.NodeId, Host: b.Host, Port: b.Port})
+	}
+	resp.ClusterAuthorizedOperations = noAuthorizedOperations
+	n.reply(req, resp)
+}
+
+func (n *Node) handleListPartitionReassignments(req *Request) {
+	resp := &kmsg.ListPartitionReassignmentsResponse{}
+	resp.SetDefaults()
+	resp.Topics = []kmsg.ListPartitionReassignmentsResponseOngoingTopicReassignment{}
+	n.reply(req, resp)
+}
+
+func (n *Node) handleDescribeConfigs(req *Request) {
+	body := req.Body.(*kmsg.DescribeConfigsRequest)
+	resp := &kmsg.DescribeConfigsResponse{}
+	resp.SetDefaults()
+	resp.Results = make([]kmsg.DescribeConfigsResponseDescribeConfigsResult, len(body.Resources))
+	const resourceTopic = 2
+	for i, res := range body.Resources {
+		out := &resp.Results[i]
+		out.SetDefaults()
+		out.ResourceType, out.ResourceName = res.ResourceType, res.ResourceName
+		out.Configs = []kmsg.DescribeConfigsResponseDescribeConfigsResourceResult{}
+		t := n.meta.byName[res.ResourceName]
+		switch {
+		case res.ResourceType != resourceTopic:
+			out.ErrorCode = errInvalidRequest
+			out.ErrorMessage = kmsg.Str("Ringlog describes the configuration of topics only.")
+			continue
+		case t == nil:
+			out.ErrorCode = errUnknownTopicOrPartition
+			out.ErrorMessage = kmsg.Str("This server does not host this topic-partition.")
+			continue
+		}
+		for _, c := range n.effectiveConfigs(t) {
+			if res.ConfigurationKeys != nil && !contains(res.ConfigurationKeys, c.name) {
+				continue
+			}
+			var e kmsg.DescribeConfigsResponseDescribeConfigsResourceResult
+			e.SetDefaults()
+			e.Name, e.Value = c.name, kmsg.Str(c.value)
+			e.ConfigSource = 5 // DEFAULT_CONFIG
+			if c.override {
+				e.ConfigSource = 1 // DYNAMIC_TOPIC_CONFIG
+			}
+			e.Synonyms = []kmsg.DescribeConfigsResponseDescribeConfigsSynonym{}
+			if body.IncludeSynonyms && c.override {
+				e.Synonyms = append(e.Synonyms, kmsg.DescribeConfigsResponseDescribeConfigsSynonym{Name: c.name, Value: kmsg.Str(c.value), Source: 1})
+			}
+			e.ConfigType = configType(c.name)
+			out.Configs = append(out.Configs, e)
+		}
+	}
+	n.reply(req, resp)
+}
+
+// configType is the Kafka ConfigDef type code of a topic config.
+func configType(name string) int8 {
+	switch name {
+	case "cleanup.policy":
+		return 7 // LIST
+	case "max.message.bytes", "segment.bytes":
+		return 3 // INT
+	}
+	return 5 // LONG
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
