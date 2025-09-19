@@ -1,0 +1,259 @@
+package core
+
+import (
+	"errors"
+
+	"github.com/raunak0400/ringlog/internal/record"
+	"github.com/raunak0400/ringlog/internal/storage"
+	"github.com/raunak0400/ringlog/kmsg"
+)
+
+// ---------------------------------------------------------------- Produce
+
+func (n *Node) handleProduce(req *Request) {
+	body := req.Body.(*kmsg.ProduceRequest)
+	resp := &kmsg.ProduceResponse{}
+	resp.SetDefaults()
+	resp.Responses = make([]kmsg.ProduceResponseTopicProduceResponse, len(body.TopicData))
+	op := &pendingOp{n: n, req: req, produce: resp}
+	acks := body.Acks
+	anyError := false
+	var waits []*produceWait
+	var later []func() // verdicts that first need proof this node still leads
+	for ti := range body.TopicData {
+		td := &body.TopicData[ti]
+		tr := &resp.Responses[ti]
+		tr.Name, tr.TopicId = td.Name, td.TopicId
+		tr.PartitionResponses = make([]kmsg.ProduceResponsePartitionProduceResponse, len(td.PartitionData))
+		var t *topic
+		unknown := errUnknownTopicOrPartition
+		if req.Version >= 13 {
+			t, unknown = n.meta.byID[td.TopicId], errUnknownTopicID
+		} else {
+			t = n.meta.byName[td.Name]
+		}
+		for pi := range td.PartitionData {
+			pd := &td.PartitionData[pi]
+			pr := &tr.PartitionResponses[pi]
+			pr.SetDefaults()
+			pr.Index, pr.BaseOffset = pd.Index, -1
+			pr.RecordErrors = []kmsg.ProduceResponseBatchIndexAndErrorMessage{}
+			fail := func(code int16, msg string) {
+				pr.ErrorCode, anyError = code, true
+				if msg != "" {
+					pr.ErrorMessage = kmsg.Str(msg)
+				}
+			}
+			switch {
+			case acks != -1 && acks != 0 && acks != 1:
+				fail(errInvalidRequiredAcks, "")
+				continue
+			case t == nil:
+				fail(unknown, "")
+				continue
+			case pd.Index < 0 || int(pd.Index) >= len(t.parts):
+				fail(errUnknownTopicOrPartition, "")
+				continue
+			case t.internal:
+				fail(errInvalidTopic, "Clients may not write to the offsets topic.")
+				continue
+			}
+			p := t.parts[pd.Index]
+			if p.failed {
+				fail(errKafkaStorageError, "")
+				continue
+			}
+			if !p.isLeader() {
+				fail(errNotLeaderOrFollower, "")
+				continue
+			}
+			if len(pd.Records) == 0 {
+				continue // nothing to append; Kafka also answers this with no error
+			}
+			h, code, msg := n.validateProduced(t, pd.Records)
+			if code != errNone {
+				fail(code, msg)
+				continue
+			}
+			if h.ProducerID >= 0 {
+				dup, code := p.checkSequence(h)
+				if code != errNone && p.r.multi && acks != 0 {
+					// "Your sequence numbers do not follow what my log holds" is only
+					// true if this log is the current one. A leader that has been
+					// deposed without noticing lacks the producer's latest batches
+					// and would send a healthy producer a fatal error, so the verdict
+					// waits for a quorum to confirm the leadership (DESIGN.md 6.5).
+					w := &produceWait{op: op, out: pr}
+					waits = append(waits, w)
+					op.waiting++
+					later = append(later, func() {
+						p.readBarrier(func(ok bool) {
+							if ok {
+								w.complete(code)
+							} else {
+								w.complete(errNotLeaderOrFollower)
+							}
+						})
+					})
+					continue
+				}
+				if code != errNone {
+					fail(code, "")
+					continue
+				}
+				if dup != nil && n.cfg.TestPlantNoDedup {
+					dup = nil
+				}
+				if dup != nil {
+					// A retry of a batch that is already in the log: answer with
+					// the offsets it was given then, and append nothing.
+					pr.BaseOffset, pr.LogStartOffset = dup.base, p.log.Start()
+					if acks != 0 && !p.reached(dup.last, acks == -1) {
+						w := &produceWait{op: op, last: dup.last, acksAll: acks == -1, out: pr}
+						p.produceWaits = append(p.produceWaits, w)
+						waits = append(waits, w)
+						op.waiting++
+					}
+					continue
+				}
+			}
+			base, last, err := p.append(pd.Records)
+			if err != nil {
+				fail(errKafkaStorageError, "")
+				continue
+			}
+			pr.BaseOffset, pr.LogStartOffset = base, p.log.Start()
+			if acks != 0 {
+				w := &produceWait{op: op, last: last, acksAll: acks == -1, out: pr}
+				p.produceWaits = append(p.produceWaits, w)
+				waits = append(waits, w)
+				op.waiting++
+			}
+		}
+	}
+	for _, f := range later {
+		f()
+	}
+	if acks == 0 {
+		// No response is sent for acks=0. If something was rejected the only way
+		// to tell the client is to close the connection, which is what Kafka does.
+		if anyError {
+			n.out = append(n.out, Output{Conn: req.Conn, Kind: Close})
+		} else {
+			n.release(req)
+		}
+		return
+	}
+	n.settle(op, resp, int64(body.TimeoutMs), func() {
+		for _, w := range waits {
+			w.complete(errRequestTimedOut)
+		}
+	})
+}
+
+// validateProduced checks the record data of one partition of a produce request:
+// exactly one well-formed, checksummed v2 batch of a size the topic accepts, and
+// nothing the broker does not implement.
+func (n *Node) validateProduced(t *topic, records []byte) (record.Header, int16, string) {
+	h, err := record.Validate(records)
+	switch {
+	case errors.Is(err, record.ErrMagic):
+		return h, errUnsupportedForMessageFmt, "Only record batches of message format v2 are accepted."
+	case errors.Is(err, record.ErrTrailing):
+		return h, errInvalidRecord, "A produce request must carry exactly one record batch per partition."
+	case errors.Is(err, record.ErrInvalid):
+		return h, errInvalidRecord, err.Error()
+	case err != nil:
+		return h, errCorruptMessage, err.Error()
+	case len(records) > n.maxMessageBytes(t):
+		return h, errMessageTooLarge, "The record batch is larger than max.message.bytes."
+	case h.IsControl():
+		return h, errInvalidRecord, "Clients may not write control batches."
+	case h.IsTransactional():
+		// Storing a transactional batch without transaction support would let a
+		// read-committed consumer see records of a transaction that never commits.
+		return h, errInvalidTxnState, "This broker does not implement transactions."
+	case h.ProducerID >= 0 && (h.BaseSequence < 0 || h.ProducerEpoch < 0):
+		return h, errInvalidRecord, "A batch with a producer id must carry an epoch and a sequence number."
+	}
+	return h, errNone, ""
+}
+
+// ---------------------------------------------------------------- Fetch
+
+func (n *Node) handleFetch(req *Request) {
+	body := req.Body.(*kmsg.FetchRequest)
+	op := &pendingOp{n: n, req: req, fetch: body}
+	// "That offset is beyond the end of the log" is a verdict a client acts on by
+	// resetting its position, and it is only true if this log is the current one: a
+	// leader deposed without noticing has a shorter log than its successor. So when
+	// a fetch asks beyond the end, the leadership is confirmed with a quorum first
+	// (DESIGN.md 6.5); unconfirmed, the answer is NOT_LEADER_OR_FOLLOWER.
+	var beyond []*partition
+	for ti := range body.Topics {
+		ft := &body.Topics[ti]
+		t := n.meta.byName[ft.Topic]
+		if req.Version >= 13 {
+			t = n.meta.byID[ft.TopicId]
+		}
+		for _, fp := range ft.Partitions {
+			if t == nil || fp.Partition < 0 || int(fp.Partition) >= len(t.parts) {
+				continue
+			}
+			p := t.parts[fp.Partition]
+			if p.failed || !p.r.multi || !p.isLeader() || fp.FetchOffset <= p.log.End() {
+				continue
+			}
+			seen := false
+			for _, b := range beyond {
+				seen = seen || b == p
+			}
+			if !seen {
+				beyond = append(beyond, p)
+			}
+		}
+	}
+	if len(beyond) == 0 {
+		op.endConfirmed = true
+		n.retryFetch(op, false)
+		return
+	}
+	pending, started, all := len(beyond), false, true
+	for _, p := range beyond {
+		p.readBarrier(func(ok bool) {
+			all = all && ok
+			if pending--; pending == 0 && started && !op.done {
+				op.endConfirmed = all
+				n.retryFetch(op, true)
+			}
+		})
+	}
+	started = true
+	if pending == 0 {
+		op.endConfirmed = all
+		n.retryFetch(op, true)
+		return
+	}
+	n.park(op, 5000, func() { n.retryFetch(op, true) })
+}
+
+// retryFetch evaluates a fetch. It answers if there is an error to report, enough
+// data (min_bytes), no willingness to wait, or the deadline has passed (force).
+// Otherwise the fetch stays parked on the partitions it reads, and is evaluated
+// again when one of their high watermarks advances.
+func (n *Node) retryFetch(op *pendingOp, force bool) {
+	body := op.fetch
+	resp, size, hasError, watched := n.buildFetch(op.req, body, op.endConfirmed)
+	if force || hasError || size >= int(body.MinBytes) || body.MaxWaitMs <= 0 || len(watched) == 0 {
+		n.finish(op, resp)
+		return
+	}
+	if op.timer == nil {
+		n.Stats.FetchesParked++
+		n.park(op, int64(body.MaxWaitMs), func() { n.retryFetch(op, true) })
+	}
+	for _, p := range watched {
+		op.watch(p)
+	}
+}
+
