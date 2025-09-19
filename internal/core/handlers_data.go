@@ -377,3 +377,62 @@ const (
 	tsEarliestLocal = -4 // v8+: the start of the local log (no tiered storage: the log start)
 )
 
+func (n *Node) handleListOffsets(req *Request) {
+	body := req.Body.(*kmsg.ListOffsetsRequest)
+	resp := &kmsg.ListOffsetsResponse{}
+	resp.SetDefaults()
+	resp.Topics = make([]kmsg.ListOffsetsResponseListOffsetsTopicResponse, len(body.Topics))
+	for ti := range body.Topics {
+		lt := &body.Topics[ti]
+		tr := &resp.Topics[ti]
+		tr.Name = lt.Name
+		tr.Partitions = make([]kmsg.ListOffsetsResponseListOffsetsPartitionResponse, len(lt.Partitions))
+		t := n.meta.byName[lt.Name]
+		for pi := range lt.Partitions {
+			lp := &lt.Partitions[pi]
+			pr := &tr.Partitions[pi]
+			pr.SetDefaults()
+			pr.PartitionIndex, pr.Timestamp, pr.Offset, pr.LeaderEpoch = lp.PartitionIndex, -1, -1, -1
+			if t == nil || lp.PartitionIndex < 0 || int(lp.PartitionIndex) >= len(t.parts) {
+				pr.ErrorCode = errUnknownTopicOrPartition
+				continue
+			}
+			p := t.parts[lp.PartitionIndex]
+			if p.failed {
+				pr.ErrorCode = errKafkaStorageError
+				continue
+			}
+			if code := p.checkEpoch(lp.CurrentLeaderEpoch); code != errNone {
+				pr.ErrorCode = code
+				continue
+			}
+			var err error
+			switch ts := lp.Timestamp; {
+			case ts == tsLatest:
+				pr.Offset, pr.LeaderEpoch = p.hw, p.epoch
+			case ts == tsEarliest, ts == tsEarliestLocal && req.Version >= 8:
+				pr.Offset = p.log.Start()
+				pr.LeaderEpoch = p.log.EpochAt(pr.Offset)
+			case ts == tsMaxTimestamp && req.Version >= 7:
+				var found bool
+				var maxTs, off int64
+				if maxTs, off, found, err = p.log.MaxTimestamp(); found && err == nil && off < p.hw {
+					pr.Timestamp, pr.Offset, pr.LeaderEpoch = maxTs, off, p.log.EpochAt(off)
+				}
+			case ts >= 0:
+				var found bool
+				var at, off int64
+				if off, at, found, err = p.log.OffsetForTimestamp(ts, p.hw); found && err == nil {
+					pr.Timestamp, pr.Offset, pr.LeaderEpoch = at, off, p.log.EpochAt(off)
+				}
+			default:
+				pr.ErrorCode = errInvalidRequest
+			}
+			if err != nil {
+				n.logf("list offsets %s-%d: %v", t.name, p.index, err)
+				pr.ErrorCode, pr.Timestamp, pr.Offset, pr.LeaderEpoch = errKafkaStorageError, -1, -1, -1
+			}
+		}
+	}
+	n.reply(req, resp)
+}
