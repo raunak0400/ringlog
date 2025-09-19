@@ -257,3 +257,123 @@ func (n *Node) retryFetch(op *pendingOp, force bool) {
 	}
 }
 
+func (n *Node) buildFetch(req *Request, body *kmsg.FetchRequest, endConfirmed bool) (resp *kmsg.FetchResponse, size int, hasError bool, watched []*partition) {
+	resp = &kmsg.FetchResponse{}
+	resp.SetDefaults()
+	resp.Responses = make([]kmsg.FetchResponseFetchableTopicResponse, len(body.Topics))
+	replica := body.ReplicaId
+	if req.Version >= 15 {
+		replica = body.ReplicaState.ReplicaId
+	}
+	switch {
+	case replica >= 0:
+		// Ringlog nodes do not replicate through Kafka's follower fetch.
+		resp.ErrorCode, hasError = errInvalidRequest, true
+	case body.SessionId != 0:
+		// Fetch sessions (KIP-227) are not implemented; the broker never hands out
+		// a session id, so a request that names one is mistaken.
+		resp.ErrorCode, hasError = errFetchSessionIDNotFound, true
+	}
+	remaining := int(body.MaxBytes)
+	if remaining <= 0 {
+		remaining = 1 << 30
+	}
+	for ti := range body.Topics {
+		ft := &body.Topics[ti]
+		tr := &resp.Responses[ti]
+		tr.Topic, tr.TopicId = ft.Topic, ft.TopicId
+		tr.Partitions = make([]kmsg.FetchResponsePartitionData, len(ft.Partitions))
+		var t *topic
+		unknown := errUnknownTopicOrPartition
+		if req.Version >= 13 {
+			t, unknown = n.meta.byID[ft.TopicId], errUnknownTopicID
+		} else {
+			t = n.meta.byName[ft.Topic]
+		}
+		for pi := range ft.Partitions {
+			fp := &ft.Partitions[pi]
+			pr := &tr.Partitions[pi]
+			pr.SetDefaults()
+			pr.PartitionIndex = fp.Partition
+			pr.HighWatermark, pr.Records = -1, []byte{}
+			fail := func(code int16) { pr.ErrorCode, hasError = code, true }
+			if resp.ErrorCode != errNone {
+				continue
+			}
+			if t == nil {
+				fail(unknown)
+				continue
+			}
+			if fp.Partition < 0 || int(fp.Partition) >= len(t.parts) {
+				fail(errUnknownTopicOrPartition)
+				continue
+			}
+			p := t.parts[fp.Partition]
+			if p.failed {
+				fail(errKafkaStorageError)
+				continue
+			}
+			pr.HighWatermark, pr.LastStableOffset, pr.LogStartOffset = p.hw, p.hw, p.log.Start()
+			if code := p.checkEpoch(fp.CurrentLeaderEpoch); code != errNone {
+				fail(code)
+				continue
+			}
+			if fp.FetchOffset > p.log.End() && p.r.multi && !endConfirmed {
+				fail(errNotLeaderOrFollower) // see handleFetch: not proven to be the current log
+				continue
+			}
+			if fp.FetchOffset < p.log.Start() || fp.FetchOffset > p.log.End() {
+				fail(errOffsetOutOfRange)
+				continue
+			}
+			if req.Version >= 12 && fp.LastFetchedEpoch >= 0 {
+				// KIP-320 truncation detection: if the log the client read from
+				// has diverged from this one, say where the client's epoch ended.
+				epoch, end := p.log.EndOffsetFor(fp.LastFetchedEpoch)
+				if end < fp.FetchOffset || epoch < fp.LastFetchedEpoch {
+					pr.DivergingEpoch.Epoch, pr.DivergingEpoch.EndOffset = epoch, end
+					hasError = true // answer now; there is nothing to wait for
+					continue
+				}
+			}
+			watched = append(watched, p)
+			limit := min(int(fp.PartitionMaxBytes), remaining)
+			if limit <= 0 && size > 0 {
+				continue
+			}
+			data, err := p.log.Read(fp.FetchOffset, max(limit, 1), p.hw)
+			if err != nil {
+				if errors.Is(err, storage.ErrOutOfRange) {
+					fail(errOffsetOutOfRange)
+				} else {
+					n.logf("fetch %s-%d at %d: %v", t.name, p.index, fp.FetchOffset, err)
+					fail(errKafkaStorageError)
+				}
+				continue
+			}
+			// Log.Read returns one batch even if it is over the limit, so that a
+			// consumer can always progress. Only the first non-empty partition of a
+			// response is entitled to that (KIP-74).
+			if len(data) > limit && size > 0 {
+				continue
+			}
+			if len(data) > 0 {
+				pr.Records = data
+				size += len(data)
+				remaining -= len(data)
+			}
+		}
+	}
+	return resp, size, hasError, watched
+}
+
+// ---------------------------------------------------------------- ListOffsets
+
+// Special timestamps of ListOffsets.
+const (
+	tsLatest        = -1
+	tsEarliest      = -2
+	tsMaxTimestamp  = -3 // v7+: the record with the largest timestamp
+	tsEarliestLocal = -4 // v8+: the start of the local log (no tiered storage: the log start)
+)
+
