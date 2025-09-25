@@ -690,3 +690,211 @@ func (p *partition) checkReads() {
 
 // ---------------------------------------------------------------- replication: follower
 
+func (p *partition) handleAppendRequest(from int32, m *kmsg.PeerAppendRequest) {
+	n := p.n
+	r := &p.r
+	id, index := p.groupID()
+	refuse := func(epoch int32, end int64) {
+		n.sendPeer(from, &kmsg.PeerAppendResponse{TopicId: id, Partition: index, Term: r.term,
+			MatchOffset: end, MatchEpoch: epoch, Round: m.Round})
+	}
+	if m.Term < r.term && !n.cfg.TestPlantNoTermCheck {
+		refuse(-1, -1)
+		return
+	}
+	if m.Term > r.term {
+		p.setTerm(m.Term)
+	}
+	if r.role == roleLeader {
+		if !n.cfg.TestPlantNoTermCheck {
+			n.logf("%s: a second leader (node %d) in term %d; ignoring it", p.name(), from, r.term)
+			return
+		}
+		p.becomeFollower(from)
+	}
+	if r.role != roleFollower {
+		p.becomeFollower(from)
+	}
+	r.leader, r.heardAt = from, n.now.Mono
+	p.resetElection()
+	if !p.log.Holds(m.PrevOffset, m.PrevEpoch) {
+		refuse(p.log.EndOffsetFor(m.PrevEpoch))
+		return
+	}
+	// Walk the entries. One this log already has is skipped; at the first it
+	// lacks, whatever it holds beyond that point conflicts with the leader's log
+	// and is removed, and the rest is appended.
+	cur := position{m.PrevOffset, m.PrevEpoch}
+	diverged := false
+	cut := func() bool {
+		if diverged {
+			return true
+		}
+		diverged = true
+		if last := p.lastPosition(); !cur.less(last) {
+			return true
+		}
+		if cur.offset < p.hw {
+			// Never: committed entries are in every later leader's log.
+			p.fail(fmt.Errorf("refusing to truncate to offset %d, below the high watermark %d (leader %d, term %d)", cur.offset, p.hw, from, m.Term))
+			return false
+		}
+		if err := p.log.TruncateToPosition(cur.offset, cur.epoch); err != nil {
+			p.fail(err)
+			return false
+		}
+		n.Stats.Truncations++
+		return true
+	}
+	marker := func(e kmsg.PeerAppendRequestPeerEpochMarker) bool {
+		if e.Start != cur.offset || e.Epoch <= cur.epoch {
+			return false
+		}
+		if !diverged && p.log.Holds(e.Start, e.Epoch) {
+			cur.epoch = e.Epoch
+			return true
+		}
+		if !cut() {
+			return false
+		}
+		if err := p.log.StartEpoch(e.Epoch); err != nil {
+			p.fail(err)
+			return false
+		}
+		cur.epoch = e.Epoch
+		return true
+	}
+	markers := m.Markers
+	ok := true
+	for rest := m.Batches; ok && len(rest) > 0; {
+		h, err := record.ParseHeader(rest)
+		if err != nil || h.Size() > len(rest) {
+			ok = false
+			break
+		}
+		batch := rest[:h.Size()]
+		rest = rest[h.Size():]
+		for ok && len(markers) > 0 && markers[0].Start <= h.BaseOffset && markers[0].Epoch <= h.LeaderEpoch {
+			ok = marker(markers[0])
+			markers = markers[1:]
+		}
+		if !ok || h.BaseOffset != cur.offset || h.LeaderEpoch != cur.epoch {
+			ok = false
+			break
+		}
+		if !diverged && h.BaseOffset < p.log.End() && p.log.EpochAt(h.BaseOffset) == h.LeaderEpoch {
+			cur.offset = h.NextOffset() // already here: the same batch, by log matching
+			continue
+		}
+		if !cut() {
+			return
+		}
+		if err := p.log.AppendAt(batch); err != nil {
+			p.fail(err)
+			return
+		}
+		n.Stats.BatchesReplicated++
+		cur.offset = h.NextOffset()
+	}
+	for ok && len(markers) > 0 {
+		ok = marker(markers[0])
+		markers = markers[1:]
+	}
+	if p.failed {
+		return
+	}
+	if !ok {
+		n.logf("%s: malformed entries from node %d (term %d); ignored", p.name(), from, m.Term)
+		return
+	}
+	r.suspect = false
+	// The answer waits for the end of this batch of events, when the log is synced.
+	if !r.ackPending || r.ackPos.less(cur) {
+		r.ackPos = cur
+	}
+	r.ackPending, r.ackTo, r.ackRound, r.leaderHW = true, from, max(r.ackRound, m.Round), m.HighWatermark
+	if n.cfg.TestPlantAckBeforeSync {
+		p.followerCommit()
+		return
+	}
+	p.touch()
+}
+
+// followerCommit is a follower's share of EndBatch: its log is durable now, so it
+// tells the leader how far the two logs agree and adopts the leader's high
+// watermark as far as that agreement reaches.
+func (p *partition) followerCommit() {
+	n := p.n
+	r := &p.r
+	if !r.ackPending || r.role != roleFollower {
+		r.ackPending = false
+		return
+	}
+	r.ackPending = false
+	id, index := p.groupID()
+	n.sendPeer(r.ackTo, &kmsg.PeerAppendResponse{TopicId: id, Partition: index, Term: r.term, Success: true,
+		MatchOffset: r.ackPos.offset, MatchEpoch: r.ackPos.epoch, Round: r.ackRound})
+	if hw := min(r.leaderHW, r.ackPos.offset); hw > p.hw {
+		p.hw = hw
+		p.committed()
+	}
+}
+
+// committed runs when the high watermark has advanced on any replica.
+func (p *partition) committed() {
+	if p.r.keepHint && p.r.multi && p.hw > p.r.hint {
+		// The metadata image is rebuilt up to this hint after a restart; it is
+		// written before the records below it are applied.
+		p.r.hint = p.hw
+		p.saveHardState()
+	}
+	if p.onCommit != nil {
+		p.onCommit()
+	}
+}
+
+// ---------------------------------------------------------------- dispatch
+
+func (n *Node) handlePeer(e *PeerMessage) {
+	if len(n.voters) < 2 {
+		return
+	}
+	known := false
+	for _, v := range n.voters {
+		known = known || (v == e.From && v != n.cfg.NodeID)
+	}
+	if !known {
+		return
+	}
+	var p *partition
+	switch m := e.Msg.(type) {
+	case *kmsg.PeerVoteRequest:
+		if p = n.groupFor(m.TopicId, m.Partition); p != nil && !p.failed && !p.deleted {
+			p.handleVoteRequest(e.From, m)
+		}
+	case *kmsg.PeerVoteResponse:
+		if p = n.groupFor(m.TopicId, m.Partition); p != nil && !p.failed && !p.deleted {
+			p.handleVoteResponse(e.From, m)
+		}
+	case *kmsg.PeerAppendRequest:
+		if p = n.groupFor(m.TopicId, m.Partition); p != nil && !p.failed && !p.deleted {
+			p.handleAppendRequest(e.From, m)
+		}
+	case *kmsg.PeerAppendResponse:
+		if p = n.groupFor(m.TopicId, m.Partition); p != nil && !p.failed && !p.deleted {
+			p.handleAppendResponse(e.From, m)
+		}
+	case *kmsg.PeerIntent:
+		n.handleIntent(m)
+	}
+}
+
+func (n *Node) runHeartbeats() {
+	for _, p := range n.allPartitions() {
+		if p.r.multi && p.r.role == roleLeader && !p.failed && !p.deleted {
+			p.heartbeat()
+		}
+	}
+	n.retryIntents()
+	n.schedule(n.cfg.HeartbeatMs*Millisecond, n.runHeartbeats)
+}
