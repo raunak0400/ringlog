@@ -216,3 +216,257 @@ func (n *Node) applyUpTo(upTo int64, live bool) error {
 	return nil
 }
 
+// applyRecord is the metadata state machine's transition function. It must be
+// deterministic: every replica (M3) applies the same records in the same order.
+func (n *Node) applyRecord(r record.Record, live bool) int16 {
+	if len(r.Key) != 2 || len(r.Value) < 2 {
+		n.logf("metadata log: skipping a record this build does not understand")
+		return errUnknownServerError
+	}
+	recType := int16(binary.BigEndian.Uint16(r.Key))
+	rd := kmsg.NewReader(r.Value[2:])
+	version := int16(binary.BigEndian.Uint16(r.Value))
+	switch recType {
+	case recTopicCreated:
+		var rec kmsg.MetaTopicCreated
+		rec.Decode(rd, version)
+		if rd.Err() != nil {
+			return errUnknownServerError
+		}
+		delete(n.meta.proposedIDs, rec.TopicId)
+		if n.meta.byName[rec.Name] != nil {
+			return errTopicAlreadyExists // lost a race with an earlier record in the log
+		}
+		if n.meta.byID[rec.TopicId] != nil {
+			// Two topics sharing an id would share a directory. newTopicID makes
+			// this unreachable; the state machine refuses it regardless.
+			n.logf("metadata log: topic %s reuses the id of %s; ignored", rec.Name, n.meta.byID[rec.TopicId].name)
+			return errUnknownServerError
+		}
+		t := &topic{name: rec.Name, id: rec.TopicId, numPart: rec.NumPartitions, configs: rec.Configs}
+		t.logCfg, _ = topicLogConfig(n.cfg.Log, rec.Configs)
+		if t.internal = rec.Name == offsetsTopicName; t.internal {
+			t.logCfg = offsetsLogConfig(n.cfg.Log)
+		}
+		n.meta.topics = append(n.meta.topics, t)
+		n.meta.byName[t.name] = t
+		n.meta.byID[t.id] = t
+		if live {
+			defer n.topicOpened(t)
+			if err := n.openTopic(t, nil); err != nil {
+				// The topic exists in metadata; partitions that could not be
+				// opened answer KAFKA_STORAGE_ERROR.
+				n.logf("creating topic %s: %v", t.name, err)
+				for i, p := range t.parts {
+					if p == nil {
+						t.parts[i] = &partition{n: n, topic: t, index: int32(i), failed: true}
+					} else if p.log == nil {
+						p.failed = true
+					}
+				}
+			}
+		}
+		return errNone
+	case recProducerIDs:
+		var rec kmsg.MetaProducerIds
+		rec.Decode(rd, version)
+		if rd.Err() != nil || rec.Count <= 0 {
+			return errUnknownServerError
+		}
+		if rec.FirstProducerId < n.meta.nextProducerID {
+			// The block overlaps one already handed out. One proposer at a time
+			// makes this unreachable; the state machine refuses it regardless.
+			return errUnknownServerError
+		}
+		n.meta.nextProducerID = rec.FirstProducerId + int64(rec.Count)
+		if live && rec.NodeId == n.cfg.NodeID && rec.Boot == int64(n.boots) {
+			// The block is this incarnation's and nobody else's.
+			n.pids.next, n.pids.end, n.pids.asking = rec.FirstProducerId, n.meta.nextProducerID, false
+			defer n.servePIDs()
+		}
+		return errNone
+	case recCluster:
+		var rec kmsg.MetaCluster
+		rec.Decode(rd, version)
+		if rd.Err() != nil || rec.ClusterId == "" {
+			return errUnknownServerError
+		}
+		if n.clusterID == "" {
+			n.clusterID = rec.ClusterId // the first such record names the cluster for good
+		}
+		return errNone
+	case recTopicDeleted:
+		var rec kmsg.MetaTopicDeleted
+		rec.Decode(rd, version)
+		if rd.Err() != nil {
+			return errUnknownServerError
+		}
+		t := n.meta.byID[rec.TopicId]
+		if t == nil {
+			return errUnknownTopicID
+		}
+		delete(n.meta.byName, t.name)
+		delete(n.meta.byID, t.id)
+		for i, x := range n.meta.topics {
+			if x == t {
+				n.meta.topics = append(n.meta.topics[:i:i], n.meta.topics[i+1:]...)
+				break
+			}
+		}
+		if !live {
+			for i := int32(0); i < t.numPart; i++ {
+				n.meta.deletedDirs = append(n.meta.deletedDirs, partitionDir(t.id, i))
+			}
+		}
+		if live {
+			for _, p := range t.parts {
+				p.deleted = true
+				if p.r.timer != nil {
+					p.r.timer.cancelled = true
+				}
+				if p.r.role == roleLeader && p.r.multi {
+					p.becomeFollower(-1)
+				}
+				p.abortWaits(errUnknownTopicOrPartition)
+				if p.log != nil {
+					if err := p.log.Delete(); err != nil {
+						n.logf("deleting %s-%d: %v", t.name, p.index, err)
+					}
+				}
+			}
+			if err := n.fs.SyncDir("topics"); err != nil {
+				n.logf("deleting %s: %v", t.name, err)
+			}
+		}
+		return errNone
+	}
+	n.logf("metadata log: unknown record type %d", recType)
+	return errUnknownServerError
+}
+
+// ---------------------------------------------------------------- topic configs
+
+// topicConfigDefs are the topic configurations Ringlog implements. A config it
+// does not implement is rejected with INVALID_CONFIG, never silently accepted.
+var topicConfigNames = []string{"cleanup.policy", "max.message.bytes", "retention.bytes", "retention.ms", "segment.bytes"}
+
+// topicLogConfig applies topic overrides to the broker defaults.
+func topicLogConfig(base storage.Config, overrides []kmsg.MetaTopicCreatedMetaTopicConfig) (storage.Config, error) {
+	cfg := base
+	for _, o := range overrides {
+		num, numErr := strconv.ParseInt(strings.TrimSpace(o.Value), 10, 64)
+		bad := func() (storage.Config, error) {
+			return base, fmt.Errorf("invalid value %q for topic config %s", o.Value, o.Name)
+		}
+		switch o.Name {
+		case "retention.ms":
+			if numErr != nil || num < -1 {
+				return bad()
+			}
+			cfg.RetentionMs = num
+		case "retention.bytes":
+			if numErr != nil || num < -1 {
+				return bad()
+			}
+			cfg.RetentionBytes = num
+		case "segment.bytes":
+			if numErr != nil || num < 1024 || num > 1<<31-1 {
+				return bad()
+			}
+			cfg.SegmentBytes = num
+		case "max.message.bytes":
+			if numErr != nil || num < 0 {
+				return bad()
+			}
+		case "cleanup.policy":
+			if o.Value != "delete" {
+				return base, fmt.Errorf("cleanup.policy=%s is not supported (only delete)", o.Value)
+			}
+		default:
+			return base, fmt.Errorf("unknown topic config %s", o.Name)
+		}
+	}
+	return cfg, nil
+}
+
+// maxMessageBytes is the largest batch the topic accepts.
+func (n *Node) maxMessageBytes(t *topic) int {
+	for _, c := range t.configs {
+		if c.Name == "max.message.bytes" {
+			if v, err := strconv.Atoi(strings.TrimSpace(c.Value)); err == nil {
+				return v
+			}
+		}
+	}
+	return n.cfg.MaxMessageBytes
+}
+
+// effectiveConfigs lists every implemented topic config with its value and
+// whether it is a topic override, for CreateTopics and DescribeConfigs responses.
+func (n *Node) effectiveConfigs(t *topic) []configEntry {
+	values := map[string]string{
+		"cleanup.policy":    "delete",
+		"max.message.bytes": strconv.Itoa(n.cfg.MaxMessageBytes),
+		"retention.bytes":   strconv.FormatInt(n.cfg.Log.RetentionBytes, 10),
+		"retention.ms":      strconv.FormatInt(n.cfg.Log.RetentionMs, 10),
+		"segment.bytes":     strconv.FormatInt(n.cfg.Log.SegmentBytes, 10),
+	}
+	overridden := map[string]bool{}
+	for _, c := range t.configs {
+		values[c.Name] = c.Value
+		overridden[c.Name] = true
+	}
+	out := make([]configEntry, 0, len(topicConfigNames))
+	for _, name := range topicConfigNames { // a sorted slice, not the map
+		out = append(out, configEntry{name, values[name], overridden[name]})
+	}
+	return out
+}
+
+type configEntry struct {
+	name, value string
+	override    bool
+}
+
+func sortConfigs(c []kmsg.MetaTopicCreatedMetaTopicConfig) {
+	sort.Slice(c, func(i, j int) bool { return c[i].Name < c[j].Name })
+}
+
+// validTopicName applies Kafka's rules for topic names.
+func validTopicName(name string) bool {
+	if name == "" || name == "." || name == ".." || len(name) > 249 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// topicOpened runs after a topic-created record has been applied live. With one
+// voter the node already leads every partition; an offsets partition then has
+// nothing to replay. With more, one replica per partition, the same on every node
+// because it is computed from the topic id, stands for election at once so that a
+// new topic does not wait out an election timeout.
+func (n *Node) topicOpened(t *topic) {
+	if t.name == offsetsTopicName {
+		defer n.flushOffsetsWaiters(errNone)
+	}
+	for _, p := range t.parts {
+		if p == nil || p.log == nil || p.failed {
+			continue
+		}
+		if len(n.voters) == 1 {
+			p.loaded = t.internal
+			continue
+		}
+		first := (int(t.id[0])<<8 | int(t.id[1])) + int(p.index)
+		if n.voters[first%len(n.voters)] == n.cfg.NodeID {
+			p.electSoon()
+		}
+	}
+}
