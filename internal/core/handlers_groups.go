@@ -162,3 +162,154 @@ func (n *Node) findMember(groupID, memberID string, generation int32) (*group, *
 
 // ---------------------------------------------------------------- SyncGroup
 
+func (n *Node) handleSyncGroup(req *Request) {
+	body := req.Body.(*kmsg.SyncGroupRequest)
+	op := &pendingOp{n: n, req: req}
+	fail := func(code int16) {
+		resp := &kmsg.SyncGroupResponse{}
+		resp.SetDefaults()
+		resp.ErrorCode, resp.Assignment = code, []byte{}
+		n.finish(op, resp)
+	}
+	if code := n.memberCoordinatorCheck(body.GroupId); code != errNone {
+		fail(code)
+		return
+	}
+	g, m, code := n.findMember(body.GroupId, body.MemberId, body.GenerationId)
+	switch {
+	case code != errNone:
+		fail(code)
+		return
+	case body.ProtocolType != nil && *body.ProtocolType != g.protocolType,
+		body.ProtocolName != nil && *body.ProtocolName != g.protocol:
+		fail(errInconsistentGroupProtocol)
+		return
+	}
+	n.touch(g, m)
+	switch g.state {
+	case groupEmpty:
+		fail(errUnknownMemberID)
+	case groupPreparing:
+		fail(errRebalanceInProgress)
+	case groupStable:
+		m.syncOp = op
+		n.answerSync(g, m, errNone)
+	case groupCompleting:
+		n.answerSync(g, m, errRebalanceInProgress) // an earlier SyncGroup of this member, superseded
+		m.syncOp, m.synced = op, true
+		n.hold(op)
+		if m.id != g.leader {
+			return
+		}
+		// The leader's SyncGroup carries everyone's assignment. Record the
+		// generation durably, then hand the assignments out.
+		for _, id := range g.order {
+			g.members[id].assignment = []byte{}
+		}
+		for _, a := range body.Assignments {
+			if o := g.members[a.MemberId]; o != nil {
+				o.assignment = a.Assignment
+			}
+		}
+		generation := g.generation
+		n.writeGroupMetadata(g, func(code int16) {
+			if g.state != groupCompleting || g.generation != generation {
+				return // a new rebalance began; the parked SyncGroups were told so
+			}
+			if code != errNone {
+				for _, id := range g.order {
+					n.answerSync(g, g.members[id], code)
+				}
+				n.prepareRebalance(g)
+				return
+			}
+			if g.timer != nil {
+				g.timer.cancelled = true
+			}
+			g.state = groupStable
+			for _, id := range g.order {
+				n.answerSync(g, g.members[id], errNone)
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------- Heartbeat, LeaveGroup
+
+func (n *Node) handleHeartbeat(req *Request) {
+	body := req.Body.(*kmsg.HeartbeatRequest)
+	resp := &kmsg.HeartbeatResponse{}
+	resp.SetDefaults()
+	g, m, code := n.findMember(body.GroupId, body.MemberId, body.GenerationId)
+	if cc := n.memberCoordinatorCheck(body.GroupId); cc != errNone {
+		code = cc
+	}
+	switch {
+	case code != errNone:
+		resp.ErrorCode = code
+	case g.state == groupEmpty:
+		resp.ErrorCode = errUnknownMemberID
+	default:
+		n.touch(g, m)
+		if g.state == groupPreparing {
+			// The way a member learns it must rejoin.
+			resp.ErrorCode = errRebalanceInProgress
+		}
+	}
+	n.reply(req, resp)
+}
+
+func (n *Node) handleLeaveGroup(req *Request) {
+	body := req.Body.(*kmsg.LeaveGroupRequest)
+	resp := &kmsg.LeaveGroupResponse{}
+	resp.SetDefaults()
+	members := body.Members
+	if req.Version < 3 {
+		members = []kmsg.LeaveGroupRequestMemberIdentity{{MemberId: body.MemberId}}
+	}
+	resp.Members = make([]kmsg.LeaveGroupResponseMemberResponse, len(members))
+	g := n.group(body.GroupId, false)
+	cc := n.memberCoordinatorCheck(body.GroupId)
+	for i, lm := range members {
+		out := &resp.Members[i]
+		out.MemberId, out.GroupInstanceId = lm.MemberId, lm.GroupInstanceId
+		switch {
+		case cc != errNone:
+			out.ErrorCode = cc
+		case g == nil:
+			out.ErrorCode = errUnknownMemberID
+		case g.pending[lm.MemberId] != nil:
+			g.pending[lm.MemberId].cancelled = true
+			delete(g.pending, lm.MemberId)
+		case g.members[lm.MemberId] == nil:
+			out.ErrorCode = errUnknownMemberID
+		default:
+			n.removeMember(g, g.members[lm.MemberId], errUnknownMemberID)
+		}
+	}
+	if req.Version < 3 {
+		resp.ErrorCode = resp.Members[0].ErrorCode
+	} else if cc != errNone {
+		resp.ErrorCode = cc
+	}
+	n.reply(req, resp)
+}
+
+// memberCoordinatorCheck is coordinatorCheck for requests that never create
+// anything. On a single node, a group whose offsets topic does not exist yet has
+// no members and no offsets, which the caller reports in its own way, so that is
+// not an error. In a cluster the same observation proves nothing: this node's
+// metadata image may simply be behind (it restarted, or has not heard of the
+// topic yet), and answering "nothing committed" from it was the first bug the
+// simulator found (docs/BUILD_NOTES.md, entry 16).
+func (n *Node) memberCoordinatorCheck(groupID string) int16 {
+	if n.groupPartition(groupID) == nil && len(n.voters) == 1 {
+		return errNone
+	}
+	return n.coordinatorCheck(groupID)
+}
+
+// ---------------------------------------------------------------- OffsetCommit
+
+const maxOffsetMetadata = 4096
+
