@@ -313,3 +313,113 @@ func (n *Node) memberCoordinatorCheck(groupID string) int16 {
 
 const maxOffsetMetadata = 4096
 
+func (n *Node) handleOffsetCommit(req *Request) {
+	body := req.Body.(*kmsg.OffsetCommitRequest)
+	op := &pendingOp{n: n, req: req}
+	resp := &kmsg.OffsetCommitResponse{}
+	resp.SetDefaults()
+	resp.Topics = make([]kmsg.OffsetCommitResponseTopic, len(body.Topics))
+	for i, t := range body.Topics {
+		resp.Topics[i].Name, resp.Topics[i].TopicId = t.Name, t.TopicId
+		resp.Topics[i].Partitions = make([]kmsg.OffsetCommitResponsePartition, len(t.Partitions))
+		for j, p := range t.Partitions {
+			resp.Topics[i].Partitions[j].PartitionIndex = p.PartitionIndex
+		}
+	}
+	failAll := func(code int16) {
+		for i := range resp.Topics {
+			for j := range resp.Topics[i].Partitions {
+				resp.Topics[i].Partitions[j].ErrorCode = code
+			}
+		}
+		n.finish(op, resp)
+	}
+	n.withCoordinator(op, body.GroupId, failAll, func() {
+		g := n.group(body.GroupId, false)
+		generation := body.GenerationIdOrMemberEpoch
+		switch {
+		case body.GroupId == "":
+			failAll(errInvalidGroupID)
+			return
+		case generation < 0 && body.MemberId == "":
+			// A commit from outside any group membership (an admin tool, or a
+			// consumer with manual assignment). Only an empty group takes those.
+			if g != nil && g.state != groupEmpty {
+				failAll(errUnknownMemberID)
+				return
+			}
+		case g == nil:
+			failAll(errIllegalGeneration)
+			return
+		default:
+			_, m, code := n.findMember(body.GroupId, body.MemberId, generation)
+			if code == errNone && g.state == groupCompleting {
+				code = errRebalanceInProgress
+			}
+			if code != errNone {
+				failAll(code)
+				return
+			}
+			n.touch(g, m)
+		}
+		g = n.group(body.GroupId, true)
+		type commit struct {
+			tp  topicPartition
+			val committedOffset
+			out *kmsg.OffsetCommitResponsePartition
+		}
+		var commits []commit
+		var recs []record.SimpleRecord
+		for i, t := range body.Topics {
+			tp := n.meta.byName[t.Name]
+			unknown := errUnknownTopicOrPartition
+			if req.Version >= 10 {
+				tp, unknown = n.meta.byID[t.TopicId], errUnknownTopicID
+			}
+			for j, p := range t.Partitions {
+				out := &resp.Topics[i].Partitions[j]
+				meta := ""
+				if p.CommittedMetadata != nil {
+					meta = *p.CommittedMetadata
+				}
+				switch {
+				case tp == nil:
+					out.ErrorCode = unknown
+					continue
+				case p.PartitionIndex < 0 || int(p.PartitionIndex) >= len(tp.parts):
+					out.ErrorCode = errUnknownTopicOrPartition
+					continue
+				case len(meta) > maxOffsetMetadata:
+					out.ErrorCode = errOffsetMetadataTooLarge
+					continue
+				}
+				c := commit{topicPartition{tp.name, p.PartitionIndex},
+					committedOffset{p.CommittedOffset, p.CommittedLeaderEpoch, meta, n.now.Wall}, out}
+				commits = append(commits, c)
+				recs = append(recs, record.SimpleRecord{
+					Key: coordKey(coordOffsetCommit, &kmsg.OffsetCommitKey{Group: g.id, Topic: c.tp.topic, Partition: c.tp.partition}),
+					Value: coordValue(offsetCommitValueVersion, &kmsg.OffsetCommitValue{Offset: c.val.offset, LeaderEpoch: c.val.leaderEpoch,
+						Metadata: c.val.metadata, CommitTimestamp: c.val.timestamp, ExpireTimestamp: -1}),
+				})
+			}
+		}
+		if len(recs) == 0 {
+			n.finish(op, resp)
+			return
+		}
+		n.appendCoordinator(g.part, recs, func(code int16) {
+			for _, c := range commits {
+				if code == errNone {
+					// Committed: from this moment OffsetFetch returns it.
+					g.offsets[c.tp] = c.val
+				} else {
+					c.out.ErrorCode = code
+				}
+			}
+			n.finish(op, resp)
+		})
+	})
+}
+
+// ---------------------------------------------------------------- OffsetFetch
+
