@@ -423,3 +423,65 @@ func (n *Node) handleOffsetCommit(req *Request) {
 
 // ---------------------------------------------------------------- OffsetFetch
 
+// handleOffsetFetch answers with committed offsets. In a cluster it is a
+// linearizable read: before answering, the coordinator confirms with a quorum that
+// it still leads the offsets partition (DESIGN.md 6.5), because a deposed
+// coordinator that had not noticed yet could return an offset older than one its
+// successor has already acknowledged.
+func (n *Node) handleOffsetFetch(req *Request) {
+	body := req.Body.(*kmsg.OffsetFetchRequest)
+	ids := []string{body.GroupId}
+	if req.Version >= 8 {
+		ids = ids[:0]
+		for _, gr := range body.Groups {
+			ids = append(ids, gr.GroupId)
+		}
+	}
+	op := &pendingOp{n: n, req: req}
+	codes := make([]int16, len(ids))
+	var barriers []*partition
+	for i, id := range ids {
+		codes[i] = n.memberCoordinatorCheck(id)
+		p := n.groupPartition(id)
+		if codes[i] != errNone || p == nil || !p.r.multi {
+			continue
+		}
+		seen := false
+		for _, b := range barriers {
+			seen = seen || b == p
+		}
+		if !seen {
+			barriers = append(barriers, p)
+		}
+	}
+	pending, started := len(barriers), false
+	answer := func() { n.finish(op, n.buildOffsetFetch(req, body, codes)) }
+	for _, p := range barriers {
+		p.readBarrier(func(ok bool) {
+			if !ok {
+				for i, id := range ids {
+					if n.groupPartition(id) == p && codes[i] == errNone {
+						codes[i] = errNotCoordinator
+					}
+				}
+			}
+			if pending--; pending == 0 && started {
+				answer()
+			}
+		})
+	}
+	started = true
+	if pending == 0 {
+		answer()
+		return
+	}
+	n.park(op, 5000, func() {
+		for i := range codes {
+			if codes[i] == errNone {
+				codes[i] = errCoordinatorNotAvailable
+			}
+		}
+		answer()
+	})
+}
+
