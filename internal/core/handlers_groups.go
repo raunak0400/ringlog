@@ -485,3 +485,199 @@ func (n *Node) handleOffsetFetch(req *Request) {
 	})
 }
 
+func (n *Node) buildOffsetFetch(req *Request, body *kmsg.OffsetFetchRequest, codes []int16) *kmsg.OffsetFetchResponse {
+	resp := &kmsg.OffsetFetchResponse{}
+	resp.SetDefaults()
+	// one answers for a single group: the listed partitions, or every committed
+	// offset when topics is nil.
+	type want struct {
+		name  string
+		id    [16]byte
+		parts []int32
+	}
+	one := func(groupID string, all bool, wants []want) []kmsg.OffsetFetchResponseTopics {
+		g := n.group(groupID, false)
+		if all {
+			wants = nil
+			if g != nil {
+				for _, tp := range g.sortedOffsets() {
+					if len(wants) == 0 || wants[len(wants)-1].name != tp.topic {
+						w := want{name: tp.topic}
+						if t := n.meta.byName[tp.topic]; t != nil {
+							w.id = t.id
+						}
+						wants = append(wants, w)
+					}
+					wants[len(wants)-1].parts = append(wants[len(wants)-1].parts, tp.partition)
+				}
+			}
+		}
+		out := make([]kmsg.OffsetFetchResponseTopics, len(wants))
+		for i, w := range wants {
+			out[i].Name, out[i].TopicId = w.name, w.id
+			out[i].Partitions = make([]kmsg.OffsetFetchResponsePartitions, len(w.parts))
+			for j, p := range w.parts {
+				pr := &out[i].Partitions[j]
+				pr.SetDefaults()
+				pr.PartitionIndex, pr.CommittedOffset, pr.CommittedLeaderEpoch, pr.Metadata = p, -1, -1, kmsg.Str("")
+				if req.Version >= 10 && w.name == "" {
+					pr.ErrorCode = errUnknownTopicID
+					continue
+				}
+				if g != nil {
+					if c, ok := g.offsets[topicPartition{w.name, p}]; ok {
+						pr.CommittedOffset, pr.CommittedLeaderEpoch, pr.Metadata = c.offset, c.leaderEpoch, kmsg.Str(c.metadata)
+					}
+				}
+			}
+		}
+		return out
+	}
+	if req.Version >= 8 {
+		resp.Groups = make([]kmsg.OffsetFetchResponseGroup, len(body.Groups))
+		for i, gr := range body.Groups {
+			var wants []want
+			for _, t := range gr.Topics {
+				w := want{name: t.Name, id: t.TopicId, parts: t.PartitionIndexes}
+				if req.Version >= 10 {
+					w.name = ""
+					if tp := n.meta.byID[t.TopicId]; tp != nil {
+						w.name = tp.name
+					}
+				}
+				wants = append(wants, w)
+			}
+			resp.Groups[i].GroupId = gr.GroupId
+			if codes[i] != errNone {
+				resp.Groups[i].ErrorCode, resp.Groups[i].Topics = codes[i], []kmsg.OffsetFetchResponseTopics{}
+				continue
+			}
+			resp.Groups[i].Topics = one(gr.GroupId, gr.Topics == nil, wants)
+		}
+	} else if codes[0] != errNone {
+		resp.ErrorCode, resp.Topics = codes[0], []kmsg.OffsetFetchResponseTopic{}
+	} else {
+		var wants []want
+		for _, t := range body.Topics {
+			wants = append(wants, want{name: t.Name, parts: t.PartitionIndexes})
+		}
+		topics := one(body.GroupId, body.Topics == nil, wants)
+		resp.Topics = make([]kmsg.OffsetFetchResponseTopic, len(topics))
+		for i, t := range topics {
+			resp.Topics[i].Name = t.Name
+			resp.Topics[i].Partitions = make([]kmsg.OffsetFetchResponsePartition, len(t.Partitions))
+			for j, p := range t.Partitions {
+				resp.Topics[i].Partitions[j] = kmsg.OffsetFetchResponsePartition{PartitionIndex: p.PartitionIndex,
+					CommittedOffset: p.CommittedOffset, CommittedLeaderEpoch: p.CommittedLeaderEpoch, Metadata: p.Metadata, ErrorCode: p.ErrorCode}
+			}
+		}
+	}
+	return resp
+}
+
+// ---------------------------------------------------------------- DescribeGroups, ListGroups
+
+func (n *Node) handleDescribeGroups(req *Request) {
+	body := req.Body.(*kmsg.DescribeGroupsRequest)
+	resp := &kmsg.DescribeGroupsResponse{}
+	resp.SetDefaults()
+	resp.Groups = make([]kmsg.DescribeGroupsResponseDescribedGroup, len(body.Groups))
+	for i, id := range body.Groups {
+		out := &resp.Groups[i]
+		out.SetDefaults()
+		out.GroupId, out.Members, out.AuthorizedOperations = id, []kmsg.DescribeGroupsResponseDescribedGroupMember{}, noAuthorizedOperations
+		g := n.group(id, false)
+		if cc := n.memberCoordinatorCheck(id); cc != errNone {
+			out.ErrorCode, out.GroupState = cc, ""
+			continue
+		}
+		if g == nil {
+			// Kafka describes a group it has never heard of as Dead; from v6 it
+			// also says so with an error.
+			out.GroupState = "Dead"
+			if req.Version >= 6 {
+				out.ErrorCode, out.ErrorMessage = errGroupIDNotFound, kmsg.Str("Group "+id+" not found.")
+			}
+			continue
+		}
+		out.GroupState, out.ProtocolType, out.ProtocolData = g.state.String(), g.protocolType, g.protocol
+		for _, mid := range g.order {
+			m := g.members[mid]
+			assignment := m.assignment
+			if assignment == nil {
+				assignment = []byte{}
+			}
+			out.Members = append(out.Members, kmsg.DescribeGroupsResponseDescribedGroupMember{MemberId: m.id, GroupInstanceId: m.instanceID,
+				ClientId: m.clientID, ClientHost: "/unknown", MemberMetadata: m.metadataFor(g.protocol), MemberAssignment: assignment})
+		}
+	}
+	n.reply(req, resp)
+}
+
+func (n *Node) handleListGroups(req *Request) {
+	body := req.Body.(*kmsg.ListGroupsRequest)
+	resp := &kmsg.ListGroupsResponse{}
+	resp.SetDefaults()
+	resp.Groups = []kmsg.ListGroupsResponseListedGroup{}
+	wantType := len(body.TypesFilter) == 0
+	for _, t := range body.TypesFilter {
+		wantType = wantType || t == "classic" || t == "Classic"
+	}
+	ids := make([]string, 0, len(n.coord.groups))
+	for id := range n.coord.groups { // detlint:ordered sorted below
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		g := n.coord.groups[id]
+		if !wantType || (len(body.StatesFilter) > 0 && !contains(body.StatesFilter, g.state.String())) {
+			continue
+		}
+		resp.Groups = append(resp.Groups, kmsg.ListGroupsResponseListedGroup{GroupId: id, ProtocolType: g.protocolType,
+			GroupState: g.state.String(), GroupType: "classic"})
+	}
+	n.reply(req, resp)
+}
+
+// ---------------------------------------------------------------- OffsetForLeaderEpoch
+
+// handleOffsetForLeaderEpoch answers the question a consumer asks after it sees a
+// new leader epoch (KIP-320): "my last record was in epoch E; where did E end?" If
+// the answer is before the consumer's position, its log was truncated and it must
+// rewind. Ringlog starts a new epoch on every restart, so clients ask this after
+// each one. The epoch table answers it directly.
+func (n *Node) handleOffsetForLeaderEpoch(req *Request) {
+	body := req.Body.(*kmsg.OffsetForLeaderEpochRequest)
+	resp := &kmsg.OffsetForLeaderEpochResponse{}
+	resp.SetDefaults()
+	resp.Topics = make([]kmsg.OffsetForLeaderEpochResponseOffsetForLeaderTopicResult, len(body.Topics))
+	for i, lt := range body.Topics {
+		resp.Topics[i].Topic = lt.Topic
+		resp.Topics[i].Partitions = make([]kmsg.OffsetForLeaderEpochResponseEpochEndOffset, len(lt.Partitions))
+		t := n.meta.byName[lt.Topic]
+		for j, lp := range lt.Partitions {
+			out := &resp.Topics[i].Partitions[j]
+			out.SetDefaults()
+			out.Partition, out.LeaderEpoch, out.EndOffset = lp.Partition, -1, -1
+			if t == nil || lp.Partition < 0 || int(lp.Partition) >= len(t.parts) {
+				out.ErrorCode = errUnknownTopicOrPartition
+				continue
+			}
+			p := t.parts[lp.Partition]
+			if p.failed {
+				out.ErrorCode = errKafkaStorageError
+				continue
+			}
+			if code := p.checkEpoch(lp.CurrentLeaderEpoch); code != errNone {
+				out.ErrorCode = code
+				continue
+			}
+			epoch, end := p.log.EndOffsetFor(lp.LeaderEpoch)
+			if end > p.hw {
+				end = p.hw // a consumer is never told about anything uncommitted
+			}
+			out.LeaderEpoch, out.EndOffset = epoch, end
+		}
+	}
+	n.reply(req, resp)
+}
