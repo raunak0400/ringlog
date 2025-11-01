@@ -102,3 +102,159 @@ func TestUnsupportedVersions(t *testing.T) {
 	}
 }
 
+func TestTopicLifecycle(t *testing.T) {
+	h := newHarness(t)
+	id := h.mustCreate("orders", 3)
+	if id == ([16]byte{}) {
+		t.Fatal("no topic id")
+	}
+	cases := []struct {
+		name       string
+		partitions int32
+		rf         int16
+		config     string
+		want       int16
+	}{
+		{"orders", 1, 1, "", errTopicAlreadyExists},
+		{"bad name!", 1, 1, "", errInvalidTopic},
+		{"", 1, 1, "", errInvalidTopic},
+		{"p0", 0, 1, "", errInvalidPartitions},
+		{"rf2", 1, 2, "", errInvalidReplicationFactor},
+		{"cfg", 1, 1, "no.such.config", errInvalidConfig},
+		{"compact", 1, 1, "cleanup.policy=compact", errInvalidConfig},
+		{"defaults", -1, -1, "", errNone},
+	}
+	for _, c := range cases {
+		req := &kmsg.CreateTopicsRequest{TimeoutMs: 1000, Topics: []kmsg.CreateTopicsRequestCreatableTopic{{Name: c.name, NumPartitions: c.partitions, ReplicationFactor: c.rf}}}
+		if c.config != "" {
+			k, v, _ := strings.Cut(c.config, "=")
+			req.Topics[0].Configs = []kmsg.CreateTopicsRequestCreatableTopicConfig{{Name: k, Value: kmsg.Str(v)}}
+		}
+		if got := call[*kmsg.CreateTopicsResponse](h, 5, req).Topics[0]; got.ErrorCode != c.want {
+			t.Errorf("create %q: error %d (%v), want %d", c.name, got.ErrorCode, got.ErrorMessage, c.want)
+		}
+	}
+	// validate_only checks but does not create.
+	vo := &kmsg.CreateTopicsRequest{ValidateOnly: true, Topics: []kmsg.CreateTopicsRequestCreatableTopic{{Name: "dry", NumPartitions: 2, ReplicationFactor: 1}}}
+	if got := call[*kmsg.CreateTopicsResponse](h, 7, vo).Topics[0]; got.ErrorCode != 0 || got.NumPartitions != 2 {
+		t.Errorf("validate only: %+v", got)
+	}
+
+	md := call[*kmsg.MetadataResponse](h, 12, &kmsg.MetadataRequest{}) // null topic list: all topics
+	if len(md.Topics) != 2 || *md.Topics[0].Name != "orders" || *md.Topics[1].Name != "defaults" || len(md.Brokers) != 1 {
+		t.Fatalf("metadata for all topics: %+v", md.Topics)
+	}
+	if len(md.Topics[0].Partitions) != 3 || md.Topics[0].TopicId != id || len(md.Topics[1].Partitions) != 1 {
+		t.Fatalf("metadata partitions: %+v", md.Topics)
+	}
+	for i, p := range md.Topics[0].Partitions {
+		if p.PartitionIndex != int32(i) || p.LeaderId != 1 || p.LeaderEpoch != 0 || len(p.IsrNodes) != 1 {
+			t.Errorf("partition metadata: %+v", p)
+		}
+	}
+	byName := &kmsg.MetadataRequest{Topics: []kmsg.MetadataRequestTopic{{Name: kmsg.Str("orders")}, {Name: kmsg.Str("dry")}, {TopicId: id}}}
+	md = call[*kmsg.MetadataResponse](h, 12, byName)
+	if md.Topics[0].ErrorCode != 0 || md.Topics[1].ErrorCode != errUnknownTopicOrPartition || md.Topics[2].ErrorCode != 0 || *md.Topics[2].Name != "orders" {
+		t.Fatalf("metadata by name and id: %+v", md.Topics)
+	}
+	if md = call[*kmsg.MetadataResponse](h, 6, &kmsg.MetadataRequest{Topics: []kmsg.MetadataRequestTopic{}}); len(md.Topics) != 0 {
+		t.Fatalf("an empty topic list must return no topics, got %d", len(md.Topics))
+	}
+
+	// Delete by name (v5) and by id (v6); unknown ones are errors.
+	del := call[*kmsg.DeleteTopicsResponse](h, 5, &kmsg.DeleteTopicsRequest{TopicNames: []string{"defaults", "nope"}, TimeoutMs: 1000})
+	if del.Responses[0].ErrorCode != 0 || del.Responses[1].ErrorCode != errUnknownTopicOrPartition {
+		t.Fatalf("delete by name: %+v", del.Responses)
+	}
+	h.produce("orders", 0, testBatch("a", 3, 1))
+	del = call[*kmsg.DeleteTopicsResponse](h, 6, &kmsg.DeleteTopicsRequest{TimeoutMs: 1000, Topics: []kmsg.DeleteTopicsRequestDeleteTopicState{{TopicId: id}, {TopicId: [16]byte{9}}}})
+	if del.Responses[0].ErrorCode != 0 || *del.Responses[0].Name != "orders" || del.Responses[1].ErrorCode != errUnknownTopicID {
+		t.Fatalf("delete by id: %+v", del.Responses)
+	}
+	if pr := h.produce("orders", 0, testBatch("b", 1, 1)); pr.ErrorCode != errUnknownTopicOrPartition {
+		t.Fatalf("produce to a deleted topic: %d", pr.ErrorCode)
+	}
+	for _, p := range h.fs.Paths() {
+		if strings.HasPrefix(p, "topics/") {
+			t.Errorf("file left behind after topic deletion: %s", p)
+		}
+	}
+	// Same name again is a new topic: new id, empty log.
+	id2 := h.mustCreate("orders", 1)
+	if id2 == id {
+		t.Fatal("recreated topic reused the old id")
+	}
+	if pr := h.produce("orders", 0, testBatch("c", 1, 1)); pr.ErrorCode != 0 || pr.BaseOffset != 0 {
+		t.Fatalf("produce to the recreated topic: %+v", pr)
+	}
+}
+
+func TestTwoCreatesOfOneNameInOneBatch(t *testing.T) {
+	h := newHarness(t)
+	mk := func() *kmsg.CreateTopicsRequest {
+		return &kmsg.CreateTopicsRequest{TimeoutMs: 1000, Topics: []kmsg.CreateTopicsRequestCreatableTopic{{Name: "race", NumPartitions: 1, ReplicationFactor: 1}}}
+	}
+	// Both arrive before either is committed, so both pass the first check; the
+	// metadata log decides, and exactly one wins.
+	a, b := h.send(1, 7, mk()), h.send(2, 7, mk())
+	if out := h.take(); len(out) != 0 {
+		t.Fatalf("a topic creation was answered before it was committed: %+v", out)
+	}
+	codes := map[int32]int16{}
+	for _, r := range h.end() {
+		codes[r.corr] = r.body.(*kmsg.CreateTopicsResponse).Topics[0].ErrorCode
+	}
+	if codes[a] != 0 || codes[b] != errTopicAlreadyExists {
+		t.Fatalf("outcomes: first %d, second %d", codes[a], codes[b])
+	}
+}
+
+func TestProduceIsAcknowledgedOnlyAfterCommit(t *testing.T) {
+	h := newHarness(t)
+	h.mustCreate("t", 1)
+	b1, b2 := testBatch("x", 3, 100), testBatch("y", 2, 200)
+	c1 := h.send(1, 9, produceReq("t", 0, -1, b1))
+	c2 := h.send(2, 9, produceReq("t", 0, 1, b2))
+	c3 := h.send(3, 9, produceReq("t", 0, 0, testBatch("z", 1, 300)))
+	// Nothing appended in this batch of events is durable yet. A fetch sees none
+	// of it, and neither acks=all nor acks=1 has been answered. acks=0 never is.
+	h.send(4, 12, fetchReq("t", 0, 0, 0, 0))
+	early := h.take()
+	if len(early) != 2 {
+		t.Fatalf("expected the fetch reply and the acks=0 release before commit, got %+v", early)
+	}
+	for _, r := range early {
+		switch {
+		case r.corr == c3 && r.kind == Release:
+		case r.kind == Respond:
+			p := r.body.(*kmsg.FetchResponse).Responses[0].Partitions[0]
+			if len(p.Records) != 0 || p.HighWatermark != 0 {
+				t.Fatalf("fetch saw uncommitted data: hw %d, %d bytes", p.HighWatermark, len(p.Records))
+			}
+		default:
+			t.Fatalf("unexpected early output %+v", r)
+		}
+	}
+	syncs := h.fs.Syncs
+	acked := map[int32]int64{}
+	for _, r := range h.end() {
+		acked[r.corr] = r.body.(*kmsg.ProduceResponse).Responses[0].PartitionResponses[0].BaseOffset
+	}
+	if len(acked) != 2 || acked[c1] != 0 || acked[c2] != 3 {
+		t.Fatalf("acknowledgements after commit: %v", acked)
+	}
+	if h.fs.Syncs-syncs != 1 {
+		t.Fatalf("three produce requests took %d syncs; group commit should need 1", h.fs.Syncs-syncs)
+	}
+	got := h.readAll("t", 0, 0)
+	if len(got) != 3 || !bytes.Equal(got[0][record.HeaderSize:], b1[record.HeaderSize:]) {
+		t.Fatalf("read back %d batches", len(got))
+	}
+	for i, b := range got {
+		hd, err := record.Validate(b)
+		if err != nil || hd.LeaderEpoch != 0 || hd.BaseOffset != []int64{0, 3, 5}[i] {
+			t.Fatalf("stored batch %d: %+v %v", i, hd, err)
+		}
+	}
+}
+
