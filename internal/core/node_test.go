@@ -324,3 +324,79 @@ func TestProduceRejections(t *testing.T) {
 	h.end()
 }
 
+func TestLongPollFetch(t *testing.T) {
+	h := newHarness(t)
+	h.mustCreate("t", 2)
+	// Parked: nothing to read, willing to wait.
+	c1 := h.send(1, 12, fetchReq("t", 0, 0, 500, 1))
+	if out := h.end(); len(out) != 0 {
+		t.Fatalf("fetch on an empty partition answered immediately: %+v", out)
+	}
+	if at, ok := h.n.NextDeadline(); !ok || at != h.now.Mono+500*Millisecond {
+		t.Fatalf("next deadline %d %v, want the fetch's max wait", at-h.now.Mono, ok)
+	}
+	// A produce to another partition does not wake it.
+	h.advance(100)
+	h.send(2, 9, produceReq("t", 1, -1, testBatch("other", 1, 1)))
+	if out := h.end(); len(out) != 1 || out[0].conn != 2 {
+		t.Fatalf("produce to another partition: %+v", out)
+	}
+	// A produce to its partition completes it, in the same batch that commits the data.
+	h.advance(100)
+	b := testBatch("data", 2, 5)
+	h.send(2, 9, produceReq("t", 0, -1, b))
+	out := h.end()
+	var fetched *kmsg.FetchResponsePartitionData
+	for _, r := range out {
+		if r.corr == c1 {
+			fetched = &r.body.(*kmsg.FetchResponse).Responses[0].Partitions[0]
+		}
+	}
+	if len(out) != 2 || fetched == nil || !bytes.Equal(fetched.Records[record.HeaderSize:], b[record.HeaderSize:]) || fetched.HighWatermark != 2 {
+		t.Fatalf("long poll was not completed by the produce: %+v", out)
+	}
+	// Deadline: answered empty, at the deadline and not before.
+	c2 := h.send(1, 12, fetchReq("t", 0, 2, 300, 1))
+	h.end()
+	h.advance(299)
+	if out := h.tick(); len(out) != 0 {
+		t.Fatalf("fetch answered before its deadline: %+v", out)
+	}
+	h.advance(1)
+	out = h.tick()
+	if len(out) != 1 || out[0].corr != c2 || len(out[0].body.(*kmsg.FetchResponse).Responses[0].Partitions[0].Records) != 0 {
+		t.Fatalf("fetch at its deadline: %+v", out)
+	}
+	// min_bytes larger than what arrives: keeps waiting, then returns what there is.
+	c3 := h.send(1, 12, fetchReq("t", 0, 2, 400, 100_000))
+	h.end()
+	h.send(2, 9, produceReq("t", 0, -1, testBatch("small", 1, 9)))
+	if out := h.end(); len(out) != 1 || out[0].conn != 2 {
+		t.Fatalf("fetch with a large min_bytes answered early: %+v", out)
+	}
+	h.advance(400)
+	out = h.tick()
+	if len(out) != 1 || out[0].corr != c3 || len(out[0].body.(*kmsg.FetchResponse).Responses[0].Partitions[0].Records) == 0 {
+		t.Fatalf("fetch with a large min_bytes at its deadline: %+v", out)
+	}
+	// A closed connection leaves nothing parked behind.
+	h.send(7, 12, fetchReq("t", 0, 3, 60_000, 1))
+	h.end()
+	h.n.Handle(h.now, ConnClosed{Conn: 7})
+	h.send(2, 9, produceReq("t", 0, -1, testBatch("late", 1, 9)))
+	if out := h.end(); len(out) != 1 || out[0].conn != 2 {
+		t.Fatalf("a closed connection's fetch was answered: %+v", out)
+	}
+	for _, p := range h.n.allPartitions() {
+		if len(p.fetchWaits) != 0 || len(p.produceWaits) != 0 {
+			t.Fatalf("partition still holds %d fetch and %d produce waiters", len(p.fetchWaits), len(p.produceWaits))
+		}
+	}
+	if len(h.n.conns) != 0 {
+		t.Fatalf("%d connections still have a parked request", len(h.n.conns))
+	}
+	if _, ok := h.n.NextDeadline(); !ok {
+		t.Fatal("the retention timer should always be scheduled")
+	}
+}
+
