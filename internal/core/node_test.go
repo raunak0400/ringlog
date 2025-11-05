@@ -258,3 +258,69 @@ func TestProduceIsAcknowledgedOnlyAfterCommit(t *testing.T) {
 	}
 }
 
+func TestProduceRejections(t *testing.T) {
+	h := newHarness(t, func(c *Config) { c.MaxMessageBytes = 2000 })
+	id := h.mustCreate("t", 2)
+	good := testBatch("g", 2, 1)
+	corrupt := append([]byte(nil), good...)
+	corrupt[len(corrupt)-1] ^= 1
+	oldMagic := append([]byte(nil), good...)
+	oldMagic[16] = 1
+	txn := append([]byte(nil), good...)
+	record.SetProducer(txn, 7, 0, 0)
+	binary.BigEndian.PutUint16(txn[record.OffsetAttributes:], 0x10)
+	record.Seal(txn)
+	noSeq := append([]byte(nil), good...)
+	record.SetProducer(noSeq, 7, 0, -1)
+	control := record.Build(1, true, []record.SimpleRecord{{Key: []byte{0, 0, 0, 0}}})
+	big := record.Build(1, false, []record.SimpleRecord{{Value: make([]byte, 3000)}})
+	cases := []struct {
+		name  string
+		batch []byte
+		want  int16
+	}{
+		{"corrupt", corrupt, errCorruptMessage},
+		{"truncated", good[:len(good)-3], errCorruptMessage},
+		{"two batches", append(append([]byte(nil), good...), good...), errInvalidRecord},
+		{"magic 1", oldMagic, errUnsupportedForMessageFmt},
+		{"transactional", txn, errInvalidTxnState},
+		{"producer id without a sequence", noSeq, errInvalidRecord},
+		{"control", control, errInvalidRecord},
+		{"too large", big, errMessageTooLarge},
+	}
+	for _, c := range cases {
+		if pr := h.produce("t", 0, c.batch); pr.ErrorCode != c.want || pr.BaseOffset != -1 {
+			t.Errorf("%s: error %d base %d, want error %d", c.name, pr.ErrorCode, pr.BaseOffset, c.want)
+		}
+	}
+	if pr := h.produce("t", 5, good); pr.ErrorCode != errUnknownTopicOrPartition {
+		t.Errorf("partition out of range: %d", pr.ErrorCode)
+	}
+	if pr := h.produce("nope", 0, good); pr.ErrorCode != errUnknownTopicOrPartition {
+		t.Errorf("unknown topic: %d", pr.ErrorCode)
+	}
+	bad := produceReq("t", 0, 2, good)
+	if pr := call[*kmsg.ProduceResponse](h, 9, bad).Responses[0].PartitionResponses[0]; pr.ErrorCode != errInvalidRequiredAcks {
+		t.Errorf("acks=2: %d", pr.ErrorCode)
+	}
+	// Version 13 names topics by id.
+	byID := &kmsg.ProduceRequest{Acks: -1, TimeoutMs: 1000, TopicData: []kmsg.ProduceRequestTopicProduceData{
+		{TopicId: id, PartitionData: []kmsg.ProduceRequestPartitionProduceData{{Index: 1, Records: testBatch("id", 1, 1)}}},
+		{TopicId: [16]byte{1}, PartitionData: []kmsg.ProduceRequestPartitionProduceData{{Index: 0, Records: testBatch("id", 1, 1)}}}}}
+	resp := call[*kmsg.ProduceResponse](h, 13, byID)
+	if resp.Responses[0].PartitionResponses[0].ErrorCode != 0 || resp.Responses[0].TopicId != id ||
+		resp.Responses[1].PartitionResponses[0].ErrorCode != errUnknownTopicID {
+		t.Errorf("produce by topic id: %+v", resp.Responses)
+	}
+	// None of the rejected batches reached the log.
+	if n := len(h.readAll("t", 0, 0)); n != 0 {
+		t.Errorf("partition 0 holds %d batches after only rejected produces", n)
+	}
+	// acks=0 with an error: the connection is closed, since no response can say so.
+	h.send(9, 9, produceReq("t", 0, 0, corrupt))
+	if out := h.take(); len(out) != 1 || out[0].kind != Close || out[0].conn != 9 {
+		t.Errorf("acks=0 with a corrupt batch: %+v", out)
+	}
+	h.end()
+}
+
