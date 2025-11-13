@@ -400,3 +400,255 @@ func TestLongPollFetch(t *testing.T) {
 	}
 }
 
+func TestFetchErrorsAndEpochs(t *testing.T) {
+	h := newHarness(t)
+	id := h.mustCreate("t", 1)
+	for i := 0; i < 5; i++ {
+		h.produce("t", 0, testBatch("a", 2, int64(i)))
+	}
+	if pr := h.fetch("t", 0, 11); pr.ErrorCode != errOffsetOutOfRange || pr.HighWatermark != 10 || pr.LogStartOffset != 0 {
+		t.Errorf("fetch past the end: %+v", pr)
+	}
+	if pr := h.fetch("t", 0, 10); pr.ErrorCode != 0 || len(pr.Records) != 0 {
+		t.Errorf("fetch at the end: %+v", pr)
+	}
+	if pr := h.fetch("t", 3, 0); pr.ErrorCode != errUnknownTopicOrPartition {
+		t.Errorf("unknown partition: %d", pr.ErrorCode)
+	}
+	withEpoch := func(current, lastFetched int32, offset int64) *kmsg.FetchResponsePartitionData {
+		req := fetchReq("", 0, offset, 0, 0)
+		req.Topics[0].TopicId = id
+		req.Topics[0].Partitions[0].CurrentLeaderEpoch = current
+		req.Topics[0].Partitions[0].LastFetchedEpoch = lastFetched
+		return &call[*kmsg.FetchResponse](h, 16, req).Responses[0].Partitions[0]
+	}
+	if pr := withEpoch(0, -1, 0); pr.ErrorCode != 0 || len(pr.Records) == 0 {
+		t.Errorf("current epoch: %+v", pr.ErrorCode)
+	}
+	if pr := withEpoch(5, -1, 0); pr.ErrorCode != errUnknownLeaderEpoch {
+		t.Errorf("epoch from the future: %d", pr.ErrorCode)
+	}
+	h.restart() // a new leader epoch begins at offset 10
+	h.produce("t", 0, testBatch("b", 2, 9))
+	if pr := withEpoch(0, -1, 0); pr.ErrorCode != errFencedLeaderEpoch {
+		t.Errorf("stale epoch: %d", pr.ErrorCode)
+	}
+	if pr := withEpoch(1, 1, 10); pr.ErrorCode != 0 || len(pr.Records) == 0 || pr.DivergingEpoch.EndOffset != -1 {
+		t.Errorf("consistent position: %+v", pr)
+	}
+	// The client claims to have read offset 11 in epoch 0, but epoch 0 ended at 10:
+	// its log has diverged, and the broker says where.
+	if pr := withEpoch(1, 0, 12); pr.ErrorCode != 0 || len(pr.Records) != 0 || pr.DivergingEpoch.Epoch != 0 || pr.DivergingEpoch.EndOffset != 10 {
+		t.Errorf("diverged position: %+v", pr)
+	}
+	// By unknown topic id.
+	req := fetchReq("", 0, 0, 0, 0)
+	req.Topics[0].TopicId = [16]byte{7}
+	if pr := call[*kmsg.FetchResponse](h, 13, req).Responses[0].Partitions[0]; pr.ErrorCode != errUnknownTopicID {
+		t.Errorf("unknown topic id: %d", pr.ErrorCode)
+	}
+	// Sessions and follower fetches are refused.
+	req = fetchReq("t", 0, 0, 0, 0)
+	req.SessionId = 5
+	if resp := call[*kmsg.FetchResponse](h, 12, req); resp.ErrorCode != errFetchSessionIDNotFound {
+		t.Errorf("fetch naming a session: %d", resp.ErrorCode)
+	}
+	req = fetchReq("t", 0, 0, 0, 0)
+	req.ReplicaId = 2
+	if resp := call[*kmsg.FetchResponse](h, 12, req); resp.ErrorCode != errInvalidRequest {
+		t.Errorf("follower fetch: %d", resp.ErrorCode)
+	}
+}
+
+func TestFetchSizeLimits(t *testing.T) {
+	h := newHarness(t)
+	h.mustCreate("t", 2)
+	for p := int32(0); p < 2; p++ {
+		for i := 0; i < 4; i++ {
+			h.produce("t", p, testBatch("s", 4, int64(i)))
+		}
+	}
+	one := len(testBatch("s", 4, 0))
+	req := fetchReq("t", 0, 0, 0, 0)
+	second := req.Topics[0].Partitions[0]
+	second.Partition = 1
+	req.Topics[0].Partitions = append(req.Topics[0].Partitions, second)
+	sizes := func(maxBytes, partMax int32) (int, int) {
+		req.MaxBytes = maxBytes
+		req.Topics[0].Partitions[0].PartitionMaxBytes, req.Topics[0].Partitions[1].PartitionMaxBytes = partMax, partMax
+		parts := call[*kmsg.FetchResponse](h, 12, req).Responses[0].Partitions
+		return len(parts[0].Records), len(parts[1].Records)
+	}
+	if a, b := sizes(1<<20, 1<<20); a != 4*one || b != 4*one {
+		t.Errorf("no limits: %d %d", a, b)
+	}
+	// A limit smaller than one batch still returns one batch, for the first
+	// partition only, so a consumer can always progress.
+	if a, b := sizes(10, 1<<20); a != one || b != 0 {
+		t.Errorf("tiny response limit: %d %d, want %d 0", a, b, one)
+	}
+	if a, b := sizes(1<<20, int32(2*one+5)); a != 2*one || b != 2*one {
+		t.Errorf("partition limit of two batches: %d %d", a, b)
+	}
+	if a, b := sizes(int32(3*one), 1<<20); a != 3*one || b != 0 {
+		t.Errorf("response limit of three batches: %d %d", a, b)
+	}
+}
+
+func TestListOffsets(t *testing.T) {
+	h := newHarness(t)
+	h.mustCreate("t", 1)
+	// 6 batches of 5 records; record i has timestamp 1000 + 10*i.
+	for b := 0; b < 6; b++ {
+		recs := make([]record.SimpleRecord, 5)
+		for i := range recs {
+			recs[i] = record.SimpleRecord{Value: []byte("v"), TimestampDelta: int64(10 * i)}
+		}
+		h.produce("t", 0, record.Build(int64(1000+50*b), false, recs))
+	}
+	ask := func(version int16, ts int64) kmsg.ListOffsetsResponseListOffsetsPartitionResponse {
+		req := &kmsg.ListOffsetsRequest{ReplicaId: -1, Topics: []kmsg.ListOffsetsRequestListOffsetsTopic{{Name: "t",
+			Partitions: []kmsg.ListOffsetsRequestListOffsetsPartition{{PartitionIndex: 0, CurrentLeaderEpoch: -1, Timestamp: ts}}}}}
+		return call[*kmsg.ListOffsetsResponse](h, version, req).Topics[0].Partitions[0]
+	}
+	type want struct{ offset, ts int64 }
+	for ts, w := range map[int64]want{
+		-1: {30, -1}, -2: {0, -1}, -3: {29, 1290}, -4: {0, -1},
+		1000: {0, 1000}, 1001: {1, 1010}, 1170: {17, 1170}, 1175: {18, 1180}, 1290: {29, 1290}, 1291: {-1, -1}, 0: {0, 1000},
+	} {
+		if got := ask(8, ts); got.ErrorCode != 0 || got.Offset != w.offset || got.Timestamp != w.ts {
+			t.Errorf("timestamp %d: offset %d ts %d err %d, want %+v", ts, got.Offset, got.Timestamp, got.ErrorCode, w)
+		}
+	}
+	if got := ask(3, 1175); got.Offset != 18 {
+		t.Errorf("v3 lookup: %+v", got)
+	}
+	if got := ask(6, -3); got.ErrorCode != errInvalidRequest {
+		t.Errorf("max-timestamp lookup before v7: %+v", got)
+	}
+	if got := ask(8, -5); got.ErrorCode != errInvalidRequest {
+		t.Errorf("tiered-storage lookup: %+v", got)
+	}
+	if got := ask(8, 1170); got.LeaderEpoch != 0 {
+		t.Errorf("leader epoch of the answer: %d", got.LeaderEpoch)
+	}
+}
+
+func TestRestartKeepsEverything(t *testing.T) {
+	h := newHarness(t)
+	id := h.mustCreate("keep", 2)
+	h.mustCreate("gone", 1)
+	var want [][]byte
+	for i := 0; i < 30; i++ {
+		b := testBatch("r", 3, int64(i))
+		h.produce("keep", 0, b)
+		want = append(want, b)
+	}
+	call[*kmsg.DeleteTopicsResponse](h, 5, &kmsg.DeleteTopicsRequest{TopicNames: []string{"gone"}, TimeoutMs: 1000})
+	cluster := h.n.ClusterID()
+	check := func(epoch int32) {
+		t.Helper()
+		if h.n.ClusterID() != cluster {
+			t.Fatal("cluster id changed")
+		}
+		md := call[*kmsg.MetadataResponse](h, 12, &kmsg.MetadataRequest{})
+		if len(md.Topics) != 1 || md.Topics[0].TopicId != id || md.Topics[0].Partitions[0].LeaderEpoch != epoch {
+			t.Fatalf("metadata after restart: %+v", md.Topics)
+		}
+		got := h.readAll("keep", 0, 0)
+		if len(got) != len(want) {
+			t.Fatalf("%d batches after restart, want %d", len(got), len(want))
+		}
+		for i := range got {
+			if !bytes.Equal(got[i][record.HeaderSize:], want[i][record.HeaderSize:]) {
+				t.Fatalf("batch %d changed across restart", i)
+			}
+		}
+	}
+	check(0)
+	h.restart()
+	check(1)
+	h.crash(7, true)
+	check(2)
+	// New writes carry the new epoch and continue the offsets.
+	if pr := h.produce("keep", 0, testBatch("new", 1, 99)); pr.BaseOffset != 90 {
+		t.Fatalf("offset after restarts: %d", pr.BaseOffset)
+	}
+	got := h.readAll("keep", 0, 90)
+	if hd, _ := record.ParseHeader(got[0]); hd.LeaderEpoch != 2 {
+		t.Fatalf("epoch stamped on a batch after two restarts: %d", hd.LeaderEpoch)
+	}
+}
+
+func TestOrphanedPartitionDirectoriesAreRemoved(t *testing.T) {
+	h := newHarness(t)
+	h.mustCreate("t", 1)
+	h.n.Shutdown()
+	h.fs.MkdirAll("topics/00000000000000000000000000000000-0")
+	f, _ := h.fs.Open("topics/00000000000000000000000000000000-0/00000000000000000000.log", true)
+	f.Sync()
+	h.fs.SyncDir("topics/00000000000000000000000000000000-0")
+	h.boot()
+	live := 0
+	for _, p := range h.fs.Paths() {
+		if strings.HasPrefix(p, "topics/00000000000000000000000000000000-0/") {
+			t.Errorf("orphan survived start-up: %s", p)
+		}
+		if strings.HasPrefix(p, "topics/") {
+			live++
+		}
+	}
+	if live == 0 {
+		t.Fatal("the live topic's files were removed too")
+	}
+}
+
+func TestRetentionRunsOnItsTimer(t *testing.T) {
+	h := newHarness(t, func(c *Config) { c.RetentionCheckMs = 1000 })
+	h.mustCreate("t", 1, "retention.ms", "60000", "segment.bytes", "1024")
+	for i := 0; i < 40; i++ {
+		h.produce("t", 0, record.Build(h.now.Wall, false, []record.SimpleRecord{{Value: make([]byte, 200)}}))
+		h.advance(5000) // 200 s of data in all
+	}
+	h.tick()
+	pr := h.fetch("t", 0, 0)
+	if pr.ErrorCode != errOffsetOutOfRange || pr.LogStartOffset == 0 || pr.HighWatermark != 40 {
+		t.Fatalf("after retention, fetch at offset 0: %+v", pr)
+	}
+	start := pr.LogStartOffset
+	if start < 20 || start > 30 {
+		t.Fatalf("log start %d: expected roughly the 28 records older than 60 s to be gone, less the active segment", start)
+	}
+	if got := h.readAll("t", 0, start); len(got) != 40-int(start) {
+		t.Fatalf("%d batches readable from the new start %d", len(got), start)
+	}
+	if h.n.Stats.SegmentsRetentionFreed == 0 {
+		t.Fatal("no segments counted as freed")
+	}
+	h.restart()
+	if pr := h.fetch("t", 0, start); pr.LogStartOffset != start || pr.ErrorCode != 0 {
+		t.Fatalf("log start after restart: %+v", pr)
+	}
+}
+
+func TestDiskFailureIsNotAcknowledged(t *testing.T) {
+	h := newHarness(t)
+	h.mustCreate("t", 2)
+	h.produce("t", 0, testBatch("ok", 1, 1))
+	h.fs.FailSyncs = true
+	if pr := h.produce("t", 0, testBatch("lost", 1, 2)); pr.ErrorCode != errKafkaStorageError || pr.BaseOffset != -1 {
+		t.Fatalf("produce whose sync failed was answered %+v", pr)
+	}
+	h.fs.FailSyncs = false
+	// The partition stays failed; the other partition is unaffected.
+	if pr := h.produce("t", 0, testBatch("again", 1, 3)); pr.ErrorCode != errKafkaStorageError {
+		t.Fatalf("produce to a failed partition: %d", pr.ErrorCode)
+	}
+	if pr := h.fetch("t", 0, 0); pr.ErrorCode != errKafkaStorageError {
+		t.Fatalf("fetch from a failed partition: %d", pr.ErrorCode)
+	}
+	if pr := h.produce("t", 1, testBatch("fine", 1, 4)); pr.ErrorCode != 0 {
+		t.Fatalf("healthy partition: %d", pr.ErrorCode)
+	}
+}
+
