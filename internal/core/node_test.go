@@ -652,3 +652,93 @@ func TestDiskFailureIsNotAcknowledged(t *testing.T) {
 	}
 }
 
+func TestAdminDescribeCalls(t *testing.T) {
+	h := newHarness(t)
+	id := h.mustCreate("b-topic", 3, "retention.ms", "1234")
+	h.mustCreate("a-topic", 1)
+	dc := &kmsg.DescribeClusterRequest{}
+	dc.SetDefaults()
+	cluster := call[*kmsg.DescribeClusterResponse](h, 2, dc)
+	if cluster.ErrorCode != 0 || cluster.ClusterId != h.n.ClusterID() || len(cluster.Brokers) != 1 || cluster.Brokers[0].Port != 9092 {
+		t.Errorf("describe cluster: %+v", cluster)
+	}
+	dtp := &kmsg.DescribeTopicPartitionsRequest{ResponsePartitionLimit: 2,
+		Topics: []kmsg.DescribeTopicPartitionsRequestTopicRequest{{Name: "b-topic"}, {Name: "a-topic"}, {Name: "missing"}}}
+	page := call[*kmsg.DescribeTopicPartitionsResponse](h, 0, dtp)
+	if len(page.Topics) != 2 || *page.Topics[0].Name != "a-topic" || len(page.Topics[1].Partitions) != 1 ||
+		page.NextCursor == nil || page.NextCursor.TopicName != "b-topic" || page.NextCursor.PartitionIndex != 1 {
+		t.Fatalf("first page: %+v cursor %+v", page.Topics, page.NextCursor)
+	}
+	dtp.Cursor = &kmsg.DescribeTopicPartitionsRequestCursor{TopicName: "b-topic", PartitionIndex: 1}
+	dtp.ResponsePartitionLimit = 100
+	page = call[*kmsg.DescribeTopicPartitionsResponse](h, 0, dtp)
+	if len(page.Topics) != 2 || page.Topics[0].TopicId != id || len(page.Topics[0].Partitions) != 2 || page.Topics[0].Partitions[0].PartitionIndex != 1 ||
+		page.Topics[1].ErrorCode != errUnknownTopicOrPartition || page.NextCursor != nil {
+		t.Fatalf("second page: %+v", page.Topics)
+	}
+	cfgs := call[*kmsg.DescribeConfigsResponse](h, 4, &kmsg.DescribeConfigsRequest{Resources: []kmsg.DescribeConfigsRequestDescribeConfigsResource{
+		{ResourceType: 2, ResourceName: "b-topic"}, {ResourceType: 2, ResourceName: "missing"}, {ResourceType: 4, ResourceName: "1"}}})
+	if cfgs.Results[1].ErrorCode != errUnknownTopicOrPartition || cfgs.Results[2].ErrorCode != errInvalidRequest {
+		t.Errorf("describe configs errors: %+v", cfgs.Results[1:])
+	}
+	found := false
+	for _, c := range cfgs.Results[0].Configs {
+		if c.Name == "retention.ms" {
+			found = *c.Value == "1234" && c.ConfigSource == 1
+		} else if c.ConfigSource != 5 {
+			t.Errorf("%s reported as an override", c.Name)
+		}
+	}
+	if !found || len(cfgs.Results[0].Configs) != len(topicConfigNames) {
+		t.Errorf("describe configs: %+v", cfgs.Results[0].Configs)
+	}
+	lpr := call[*kmsg.ListPartitionReassignmentsResponse](h, 0, &kmsg.ListPartitionReassignmentsRequest{TimeoutMs: 100})
+	if lpr.ErrorCode != 0 || len(lpr.Topics) != 0 {
+		t.Errorf("list partition reassignments: %+v", lpr)
+	}
+	for _, c := range []struct {
+		version int16
+		keyType int8
+		want    int16
+	}{{2, 0, 0}, {3, 0, 0}, {2, 1, errUnsupportedVersion}} {
+		fc := call[*kmsg.FindCoordinatorResponse](h, c.version, &kmsg.FindCoordinatorRequest{Key: "g", KeyType: c.keyType})
+		if fc.ErrorCode != c.want || (c.want == 0 && (fc.NodeId != 1 || fc.Port != 9092)) {
+			t.Errorf("find coordinator v%d type %d: %+v", c.version, c.keyType, fc)
+		}
+	}
+	fc := call[*kmsg.FindCoordinatorResponse](h, 6, &kmsg.FindCoordinatorRequest{CoordinatorKeys: []string{"g1", "g2"}})
+	if len(fc.Coordinators) != 2 || fc.Coordinators[1].Key != "g2" || fc.Coordinators[1].NodeId != 1 || fc.Coordinators[1].ErrorCode != 0 {
+		t.Errorf("batched find coordinator: %+v", fc.Coordinators)
+	}
+}
+
+// TestIntervalFsyncPolicy: with fsync on a timer, acknowledgements do not wait for
+// a sync (Kafka's default trade-off), and the timer does the syncing.
+func TestIntervalFsyncPolicy(t *testing.T) {
+	h := newHarness(t, func(c *Config) { c.Fsync, c.FsyncIntervalMs = FsyncInterval, 200 })
+	h.mustCreate("t", 1)
+	h.advance(200)
+	h.tick() // the first interval syncs the metadata log, which holds the new topic
+	before := h.fs.Syncs
+	for i := 0; i < 5; i++ {
+		if pr := h.produce("t", 0, testBatch("i", 2, int64(i))); pr.ErrorCode != 0 || pr.BaseOffset != int64(2*i) {
+			t.Fatalf("produce %d: %+v", i, pr)
+		}
+	}
+	if h.fs.Syncs != before {
+		t.Fatalf("%d syncs happened before the interval elapsed", h.fs.Syncs-before)
+	}
+	if got := h.readAll("t", 0, 0); len(got) != 5 {
+		t.Fatalf("acknowledged records not readable before the sync: %d batches", len(got))
+	}
+	h.advance(200)
+	h.tick()
+	if h.fs.Syncs != before+1 {
+		t.Fatalf("interval sync: %d syncs, want 1", h.fs.Syncs-before)
+	}
+	h.advance(200)
+	h.tick()
+	if h.fs.Syncs != before+1 {
+		t.Fatal("the timer synced a log that had nothing new")
+	}
+}
