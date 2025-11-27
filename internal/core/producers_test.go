@@ -156,3 +156,116 @@ func TestRetryInTheSameBatchOfEventsWaitsForTheCommit(t *testing.T) {
 	}
 }
 
+// exactlyOnceTrial drives idempotent producers whose responses get lost (so they
+// send batches again, sometimes several times) through node crashes, and then
+// reads the log. Each producer's sequence numbers must appear exactly once, in
+// order, with nothing missing that was ever acknowledged. It returns a description
+// of the first violation, or "".
+func exactlyOnceTrial(t testing.TB, seed uint64, plantBug bool) (violation string, batches, retries int) {
+	h := newHarness(t, func(c *Config) {
+		c.Seed = seed
+		c.Log.SegmentBytes = 2500
+		c.TestPlantNoDedup = plantBug
+	})
+	rnd := NewRand(seed*31 + 7)
+	h.mustCreate("t", 1)
+	type producer struct {
+		id      int64
+		nextSeq int32  // first sequence of the batch to send next
+		pending []byte // the batch sent but not yet known to be acknowledged
+		acked   int32  // sequences below this are acknowledged
+	}
+	producers := make([]*producer, 3)
+	for i := range producers {
+		producers[i] = &producer{id: h.initProducer().ProducerId}
+	}
+	steps := 30 + rnd.IntN(100)
+	for step := 0; step < steps; step++ {
+		p := producers[rnd.IntN(len(producers))]
+		if p.pending == nil {
+			n := 1 + rnd.IntN(3)
+			p.pending = idemBatch(fmt.Sprintf("p%d-%d", p.id, p.nextSeq), n, p.id, 0, p.nextSeq)
+			batches++
+		} else {
+			retries++
+		}
+		hd, _ := record.ParseHeader(p.pending)
+		// The broker rewrites the batch in place; a client retries with its own copy.
+		pr := h.produce("t", 0, append([]byte(nil), p.pending...))
+		if pr.ErrorCode != 0 {
+			return fmt.Sprintf("producer %d sequence %d: error %d", p.id, hd.BaseSequence, pr.ErrorCode), batches, retries
+		}
+		switch rnd.IntN(10) {
+		case 0, 1, 2: // the response is lost: the producer will send the batch again
+		case 3:
+			// The node crashes. Whether or not the batch was answered, it was
+			// synced before the answer, so the producer may count it or retry it.
+			h.crash(rnd.Uint64(), true)
+			if rnd.IntN(2) == 0 {
+				break
+			}
+			fallthrough
+		default:
+			p.acked = hd.BaseSequence + hd.RecordCount
+			p.nextSeq, p.pending = p.acked, nil
+		}
+	}
+	next := map[int64]int32{}
+	for _, b := range h.readAll("t", 0, 0) {
+		hd, _ := record.ParseHeader(b)
+		if hd.BaseSequence != next[hd.ProducerID] {
+			kind := "a gap"
+			if hd.BaseSequence < next[hd.ProducerID] {
+				kind = "a duplicate"
+			}
+			return fmt.Sprintf("producer %d: %s: sequence %d at offset %d where %d was expected", hd.ProducerID, kind, hd.BaseSequence, hd.BaseOffset, next[hd.ProducerID]), batches, retries
+		}
+		next[hd.ProducerID] = hd.BaseSequence + hd.RecordCount
+	}
+	for _, p := range producers {
+		if next[p.id] < p.acked {
+			return fmt.Sprintf("producer %d: acknowledged up to sequence %d, the log ends at %d", p.id, p.acked, next[p.id]), batches, retries
+		}
+	}
+	return "", batches, retries
+}
+
+func TestIdempotentRetriesAreExactlyOnce(t *testing.T) {
+	trials := 300
+	if testing.Short() {
+		trials = 50
+	}
+	batches, retries := 0, 0
+	for seed := uint64(1); seed <= uint64(trials); seed++ {
+		v, b, r := exactlyOnceTrial(t, seed, false)
+		if v != "" {
+			t.Fatalf("seed %d: %s", seed, v)
+		}
+		batches, retries = batches+b, retries+r
+	}
+	if retries == 0 {
+		t.Fatal("no retries were exercised")
+	}
+	t.Logf("%d trials, %d batches, %d retries through crashes: every sequence exactly once and in order", trials, batches, retries)
+	testreport.Section(t, "core", "idempotent_producer", map[string]any{
+		"trials": trials, "batches": batches, "retried_sends": retries, "violations": 0,
+		"what": "single node on the simulated disk: producers resend batches after lost responses and across crashes; each producer's sequence numbers appear in the log exactly once and in order"})
+}
+
+// TestExactlyOnceCheckerCatchesMissingDedup is the negative control: with
+// duplicate detection switched off behind a test-only flag, the same trials must
+// find duplicates.
+func TestExactlyOnceCheckerCatchesMissingDedup(t *testing.T) {
+	trials, caught := 100, 0
+	for seed := uint64(1); seed <= uint64(trials); seed++ {
+		if v, _, _ := exactlyOnceTrial(t, seed, true); v != "" {
+			caught++
+		}
+	}
+	if caught == 0 {
+		t.Fatal("a broker that appends every retry passed the exactly-once check")
+	}
+	t.Logf("missing deduplication detected in %d of %d trials", caught, trials)
+	testreport.Section(t, "core", "idempotent_producer_negative_control", map[string]any{
+		"planted_bug": "retried batches are appended again (Config.TestPlantNoDedup)", "trials": trials, "trials_where_checker_fired": caught})
+}
