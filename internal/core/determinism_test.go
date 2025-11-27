@@ -199,3 +199,136 @@ func TestDeterminismCheckCatchesMapOrder(t *testing.T) {
 		"planted_bug": "a handler ranges over a map (Config.TestPlantMapOrder)", "seeds": seeds, "seeds_detected": differing})
 }
 
+// crashTrial produces batches with acknowledgements, crashes the node at a
+// seed-chosen point, restarts it and checks the durability promise of the fsync
+// policy in force: every batch whose acknowledgement was emitted is in the log, at
+// the acknowledged offset, with the acknowledged contents, and the log has no
+// gaps. It returns a description of the first violation, or "".
+func crashTrial(t testing.TB, seed uint64, policy FsyncPolicy) (violation string, acked int) {
+	h := newHarness(t, func(c *Config) {
+		c.Seed = seed
+		c.Fsync = policy
+		c.Log.SegmentBytes = 2500
+	})
+	rnd := NewRand(seed*7919 + 1)
+	h.mustCreate("t", 2)
+	type ack struct {
+		partition int32
+		base      int64
+		batch     []byte
+	}
+	var acks []ack
+	sentBatch := map[int32]ack{} // correlation id -> what was sent
+	collect := func(replies []reply) {
+		for _, r := range replies {
+			if r.kind != Respond {
+				continue
+			}
+			pr := r.body.(*kmsg.ProduceResponse).Responses[0].PartitionResponses[0]
+			if s, ok := sentBatch[r.corr]; ok && pr.ErrorCode == 0 {
+				s.base = pr.BaseOffset
+				acks = append(acks, s)
+			}
+		}
+	}
+	steps := 20 + rnd.IntN(120)
+	for i := 0; i < steps; i++ {
+		p := int32(rnd.IntN(2))
+		b := testBatch(fmt.Sprintf("c%d-%d", seed, i), 1+rnd.IntN(4), h.now.Wall)
+		corr := h.send(ConnID(100+i), 9, produceReq("t", p, []int16{-1, 1}[rnd.IntN(2)], b))
+		sentBatch[corr] = ack{partition: p, batch: b}
+		if rnd.IntN(3) == 0 {
+			collect(h.end())
+		}
+		h.advance(int64(rnd.IntN(20)))
+	}
+	// Whatever was not acknowledged by now was never acknowledged: crash.
+	h.crash(seed, rnd.IntN(2) == 0)
+	next := map[int32]int64{}
+	stored := map[int32]map[int64][]byte{0: {}, 1: {}}
+	for p := int32(0); p < 2; p++ {
+		for {
+			pr := h.fetch("t", p, next[p])
+			if pr.ErrorCode != 0 {
+				// For example the topic itself is gone: its creation was lost.
+				return fmt.Sprintf("partition %d cannot be read after the crash: error %d", p, pr.ErrorCode), len(acks)
+			}
+			if len(pr.Records) == 0 {
+				break
+			}
+			for b := pr.Records; len(b) > 0; {
+				hd, err := record.ParseHeader(b)
+				if err != nil || hd.Size() > len(b) {
+					return fmt.Sprintf("partition %d returned a partial batch after recovery", p), len(acks)
+				}
+				if _, err := record.Validate(b[:hd.Size()]); err != nil {
+					return fmt.Sprintf("partition %d holds an invalid batch after recovery: %v", p, err), len(acks)
+				}
+				if hd.BaseOffset != next[p] {
+					return fmt.Sprintf("partition %d: gap or overlap at offset %d (expected %d)", p, hd.BaseOffset, next[p]), len(acks)
+				}
+				next[p] = hd.NextOffset()
+				stored[p][hd.BaseOffset] = append([]byte(nil), b[:hd.Size()]...)
+				b = b[hd.Size():]
+			}
+		}
+	}
+	for _, a := range acks {
+		got, ok := stored[a.partition][a.base]
+		if !ok {
+			return fmt.Sprintf("acknowledged batch at %d/%d is gone after the crash", a.partition, a.base), len(acks)
+		}
+		if !bytes.Equal(got[record.HeaderSize:], a.batch[record.HeaderSize:]) {
+			return fmt.Sprintf("acknowledged batch at %d/%d has different contents after the crash", a.partition, a.base), len(acks)
+		}
+	}
+	return "", len(acks)
+}
+
+// TestAcknowledgedRecordsSurviveACrash: under the default policy (sync before
+// acknowledging) nothing acknowledged is lost, whatever the crash does to the
+// unsynced tail.
+func TestAcknowledgedRecordsSurviveACrash(t *testing.T) {
+	trials := 400
+	if testing.Short() {
+		trials = 60
+	}
+	acked := 0
+	for seed := uint64(1); seed <= uint64(trials); seed++ {
+		v, n := crashTrial(t, seed, FsyncAlways)
+		if v != "" {
+			t.Fatalf("seed %d: %s", seed, v)
+		}
+		acked += n
+	}
+	if acked == 0 {
+		t.Fatal("no acknowledgements were checked")
+	}
+	t.Logf("%d crash trials, %d acknowledged batches, none lost", trials, acked)
+	testreport.Section(t, "core", "crash_durability", map[string]any{
+		"fsync_policy": "always", "crash_trials": trials, "acknowledged_batches_checked": acked, "acknowledged_batches_lost": 0,
+		"what": "single node on the simulated disk: crash with lost and torn unsynced writes, restart, every acknowledged batch is at its acknowledged offset"})
+}
+
+// TestCrashCheckerCatchesUnsyncedAcknowledgements is the negative control for
+// the test above. With fsync=never the broker acknowledges before data is on
+// disk, which is that policy's documented trade-off, so the same crashes must
+// lose acknowledged batches and the same checker must say so.
+func TestCrashCheckerCatchesUnsyncedAcknowledgements(t *testing.T) {
+	trials := 200
+	if testing.Short() {
+		trials = 60
+	}
+	caught := 0
+	for seed := uint64(1); seed <= uint64(trials); seed++ {
+		if v, _ := crashTrial(t, seed, FsyncNever); v != "" {
+			caught++
+		}
+	}
+	if caught == 0 {
+		t.Fatal("the crash checker reported nothing even though acknowledged data was never synced")
+	}
+	t.Logf("acknowledge-before-sync detected in %d of %d crash trials", caught, trials)
+	testreport.Section(t, "core", "crash_durability_negative_control", map[string]any{
+		"condition": "fsync=never: acknowledgements do not wait for a sync", "crash_trials": trials, "trials_where_checker_fired": caught})
+}
