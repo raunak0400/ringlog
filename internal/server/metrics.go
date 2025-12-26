@@ -182,3 +182,146 @@ func apiLabel(key int16) string {
 	return strconv.Itoa(int(key))
 }
 
+// writeMetrics writes every metric. sn is the core's state, taken on the loop.
+func (s *Server) writeMetrics(w io.Writer, sn snapshot) error {
+	p := &promWriter{w: w, seen: map[string]bool{}}
+	m := s.metrics
+	node := strconv.Itoa(int(sn.nodeID))
+
+	p.family("ringlog_build_info", "gauge", "Always 1; the labels say which build is running.")
+	p.sample("ringlog_build_info", []string{"version", s.cfg.Version, "go_version", runtime.Version()}, 1)
+	p.family("ringlog_node_id", "gauge", "This node's id.")
+	p.sample("ringlog_node_id", nil, float64(sn.nodeID))
+	p.family("ringlog_cluster_nodes", "gauge", "Nodes in the cluster's fixed list (1 for a single-node broker).")
+	p.sample("ringlog_cluster_nodes", nil, float64(len(sn.voters)))
+	p.family("ringlog_start_time_seconds", "gauge", "When this process started, in seconds since the Unix epoch.")
+	p.sample("ringlog_start_time_seconds", nil, float64(s.start.UnixMilli())/1000)
+	ready, _ := sn.readiness()
+	p.family("ringlog_ready", "gauge", "1 if /readyz would answer 200: every Raft group on this node has a known leader.")
+	p.sample("ringlog_ready", nil, boolValue(ready))
+
+	// Requests, by API, measured by the host.
+	m.mu.Lock()
+	keys := make([]int, 0, len(m.apis))
+	for k := range m.apis {
+		keys = append(keys, int(k))
+	}
+	sort.Ints(keys)
+	type row struct {
+		name  string
+		stats apiStats
+	}
+	var rows []row
+	for _, k := range keys {
+		a := m.apis[int16(k)]
+		rows = append(rows, row{apiLabel(int16(k)), apiStats{count: a.count, sum: a.sum, buckets: append([]uint64(nil), a.buckets...)}})
+	}
+	m.mu.Unlock()
+	p.family("ringlog_requests_total", "counter", "Client requests answered (or released, for acks=0), by API.")
+	for _, r := range rows {
+		p.sample("ringlog_requests_total", []string{"api", r.name}, float64(r.stats.count))
+	}
+	p.family("ringlog_request_duration_seconds", "histogram", "Time from a request's last byte arriving to its answer going to the connection's writer, by API. A long-poll Fetch counts its wait.")
+	for _, r := range rows {
+		cum := uint64(0)
+		for i, le := range latencyBuckets {
+			cum += r.stats.buckets[i]
+			p.sample("ringlog_request_duration_seconds_bucket", []string{"api", r.name, "le", formatFloat(le)}, float64(cum))
+		}
+		p.sample("ringlog_request_duration_seconds_bucket", []string{"api", r.name, "le", "+Inf"}, float64(r.stats.count))
+		p.sample("ringlog_request_duration_seconds_sum", []string{"api", r.name}, r.stats.sum)
+		p.sample("ringlog_request_duration_seconds_count", []string{"api", r.name}, float64(r.stats.count))
+	}
+
+	p.family("ringlog_client_received_bytes_total", "counter", "Bytes of request frames read from client connections.")
+	p.sample("ringlog_client_received_bytes_total", nil, float64(m.bytesIn.Load()))
+	p.family("ringlog_client_sent_bytes_total", "counter", "Bytes of response frames written to client connections.")
+	p.sample("ringlog_client_sent_bytes_total", nil, float64(m.bytesOut.Load()))
+	p.family("ringlog_peer_received_bytes_total", "counter", "Bytes of frames read from the other nodes.")
+	p.sample("ringlog_peer_received_bytes_total", nil, float64(m.peerBytesIn.Load()))
+	p.family("ringlog_peer_sent_bytes_total", "counter", "Bytes of frames written to the other nodes.")
+	p.sample("ringlog_peer_sent_bytes_total", nil, float64(m.peerBytesOut.Load()))
+	p.family("ringlog_peer_messages_dropped_total", "counter", "Messages to other nodes dropped because the link was down or its queue full (Raft retries).")
+	p.sample("ringlog_peer_messages_dropped_total", nil, float64(m.peerDrops.Load()))
+	p.family("ringlog_client_connections", "gauge", "Client connections open now.")
+	p.sample("ringlog_client_connections", nil, float64(sn.conns))
+	p.family("ringlog_client_connections_opened_total", "counter", "Client connections accepted.")
+	p.sample("ringlog_client_connections_opened_total", nil, float64(m.connsOpened.Load()))
+
+	// The core's own counters.
+	st := sn.stats
+	for _, c := range []struct {
+		name, help string
+		v          uint64
+	}{
+		{"ringlog_batches_appended_total", "Record batches appended to a log as its leader (client batches and the broker's own records).", st.BatchesAppended},
+		{"ringlog_appended_bytes_total", "Bytes of record batches appended as a leader.", st.BytesAppended},
+		{"ringlog_batches_replicated_total", "Record batches appended as a follower.", st.BatchesReplicated},
+		{"ringlog_follower_truncations_total", "Conflicting log suffixes removed as a follower.", st.Truncations},
+		{"ringlog_log_syncs_total", "fsync calls on logs.", st.Syncs},
+		{"ringlog_fetches_parked_total", "Fetch requests that waited (long poll) for data.", st.FetchesParked},
+		{"ringlog_retention_segments_removed_total", "Log segments removed by retention.", st.SegmentsRetentionFreed},
+	} {
+		p.family(c.name, "counter", c.help)
+		p.sample(c.name, nil, float64(c.v))
+	}
+
+	// Logs and Raft groups, as this node holds them.
+	type gauge struct {
+		name, help string
+		v          func(g groupSnap) float64
+	}
+	gauges := []gauge{
+		{"ringlog_log_size_bytes", "Bytes of segment files in the log.", func(g groupSnap) float64 { return float64(g.size) }},
+		{"ringlog_log_segments", "Segment files in the log.", func(g groupSnap) float64 { return float64(g.segments) }},
+		{"ringlog_log_start_offset", "First offset the log still holds.", func(g groupSnap) float64 { return float64(g.start) }},
+		{"ringlog_log_end_offset", "Offset the next appended record would get.", func(g groupSnap) float64 { return float64(g.end) }},
+		{"ringlog_log_synced_offset", "Offset below which the log is durable on this node.", func(g groupSnap) float64 { return float64(g.synced) }},
+		{"ringlog_high_watermark", "Offset below which records are committed, as this node knows it (a follower learns it from the leader).", func(g groupSnap) float64 { return float64(g.hw) }},
+		{"ringlog_raft_term", "Current Raft term of the group on this node (the partition's leader epoch).", func(g groupSnap) float64 { return float64(g.term) }},
+		{"ringlog_raft_leader_id", "Leader of the group as this node believes, -1 if unknown.", func(g groupSnap) float64 { return float64(g.leader) }},
+		{"ringlog_raft_is_leader", "1 if this node leads the group.", func(g groupSnap) float64 { return boolValue(g.role == "leader") }},
+		{"ringlog_raft_leader_ready", "1 if this node leads the group and has committed an entry of its own term.", func(g groupSnap) float64 { return boolValue(g.role == "leader" && g.ready) }},
+		{"ringlog_partition_failed", "1 if the group's log has failed on this node (a disk error); it then refuses requests.", func(g groupSnap) float64 { return boolValue(g.failed) }},
+	}
+	for _, gg := range gauges {
+		p.family(gg.name, "gauge", gg.help+` The metadata log is raft_group="metadata".`)
+		for _, g := range sn.groups {
+			p.sample(gg.name, []string{"raft_group", g.name, "topic", g.topic, "partition", strconv.Itoa(int(g.partition)), "node", node}, gg.v(g))
+		}
+	}
+
+	// Consumer groups this node coordinates, and their lag against this node's
+	// view of each partition's high watermark.
+	hw := map[string]int64{}
+	for _, g := range sn.groups {
+		hw[g.name] = g.hw
+	}
+	p.family("ringlog_consumer_group_members", "gauge", "Members of a consumer group this node coordinates.")
+	for _, cg := range sn.cgroups {
+		p.sample("ringlog_consumer_group_members", []string{"group", cg.ID, "state", cg.State}, float64(len(cg.Members)))
+	}
+	p.family("ringlog_consumer_group_generation", "gauge", "Generation of a consumer group this node coordinates.")
+	for _, cg := range sn.cgroups {
+		p.sample("ringlog_consumer_group_generation", []string{"group", cg.ID}, float64(cg.Generation))
+	}
+	p.family("ringlog_consumer_group_committed_offset", "gauge", "Committed offset of a consumer group, by partition.")
+	p.family("ringlog_consumer_group_lag", "gauge", "High watermark minus committed offset, by partition, as this node (the group's coordinator) knows the high watermark.")
+	for _, cg := range sn.cgroups {
+		for _, o := range cg.Offsets {
+			labels := []string{"group", cg.ID, "topic", o.Topic, "partition", strconv.Itoa(int(o.Partition))}
+			p.sample("ringlog_consumer_group_committed_offset", labels, float64(o.Offset))
+			if h, ok := hw[fmt.Sprintf("%s-%d", o.Topic, o.Partition)]; ok {
+				p.sample("ringlog_consumer_group_lag", labels, float64(max(h-o.Offset, 0)))
+			}
+		}
+	}
+	return p.err
+}
+
+func boolValue(b bool) float64 {
+	if b {
+		return 1
+	}
+	return 0
+}
