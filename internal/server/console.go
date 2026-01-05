@@ -314,3 +314,123 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ov)
 }
 
+// consumerGroups asks every node which groups it coordinates, then each
+// coordinator for its groups' members and committed offsets.
+func (s *Server) consumerGroups(ctx context.Context, md *kmsg.MetadataResponse, addrs map[int32]string,
+	latest map[string]map[int32]int64, errs []string) ([]consumerGroupView, []string) {
+	var out []consumerGroupView
+	for _, b := range md.Brokers {
+		addr := addrs[b.NodeId]
+		lreq := &kmsg.ListGroupsRequest{}
+		lreq.SetDefaults()
+		resp, err := s.kafka().Do(ctx, addr, kmsg.KeyListGroups, vListGroups, lreq)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("groups of node %d: %v", b.NodeId, err))
+			continue
+		}
+		lg := resp.(*kmsg.ListGroupsResponse)
+		if len(lg.Groups) == 0 {
+			continue
+		}
+		dreq := &kmsg.DescribeGroupsRequest{}
+		dreq.SetDefaults()
+		for _, g := range lg.Groups {
+			dreq.Groups = append(dreq.Groups, g.GroupId)
+		}
+		dresp, err := s.kafka().Do(ctx, addr, kmsg.KeyDescribeGroups, vDescribeGroups, dreq)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("describing groups on node %d: %v", b.NodeId, err))
+			continue
+		}
+		for _, d := range dresp.(*kmsg.DescribeGroupsResponse).Groups {
+			gv := consumerGroupView{ID: d.GroupId, State: d.GroupState, Protocol: d.ProtocolData, Coordinator: b.NodeId, Error: errName(d.ErrorCode)}
+			for _, m := range d.Members {
+				gv.Members = append(gv.Members, groupMemberView{ID: m.MemberId, ClientID: m.ClientId, Host: m.ClientHost})
+			}
+			oreq := &kmsg.OffsetFetchRequest{}
+			oreq.SetDefaults()
+			oreq.GroupId, oreq.Topics = d.GroupId, nil
+			oresp, err := s.kafka().Do(ctx, addr, kmsg.KeyOffsetFetch, vOffsetFetch, oreq)
+			if err != nil {
+				gv.Error = "offsets: " + err.Error()
+			} else {
+				of := oresp.(*kmsg.OffsetFetchResponse)
+				if of.ErrorCode != 0 {
+					gv.Error = errName(of.ErrorCode)
+				}
+				for _, t := range of.Topics {
+					for _, p := range t.Partitions {
+						if p.ErrorCode != 0 || p.CommittedOffset < 0 {
+							continue
+						}
+						ov := groupOffsetView{Topic: t.Name, Partition: p.PartitionIndex, Committed: p.CommittedOffset, HighWatermark: -1}
+						if h, ok := latest[t.Name][p.PartitionIndex]; ok && h >= 0 {
+							ov.HighWatermark, ov.Lag = h, max(h-p.CommittedOffset, 0)
+							gv.TotalLag += ov.Lag
+						}
+						gv.Offsets = append(gv.Offsets, ov)
+					}
+				}
+			}
+			out = append(out, gv)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, errs
+}
+
+// leaderOf returns the address of a partition's leader.
+func (s *Server) leaderOf(ctx context.Context, topic string, partition int32) (string, error) {
+	md, err := s.metadata(ctx)
+	if err != nil {
+		return "", err
+	}
+	addrs := brokerAddrs(md)
+	for _, t := range md.Topics {
+		if t.Name == nil || *t.Name != topic {
+			continue
+		}
+		if t.ErrorCode != 0 {
+			return "", errors.New(errName(t.ErrorCode))
+		}
+		for _, p := range t.Partitions {
+			if p.PartitionIndex == partition {
+				if p.LeaderId < 0 || addrs[p.LeaderId] == "" {
+					return "", fmt.Errorf("partition %d has no leader right now", partition)
+				}
+				return addrs[p.LeaderId], nil
+			}
+		}
+		return "", fmt.Errorf("topic %s has no partition %d", topic, partition)
+	}
+	return "", fmt.Errorf("no topic named %q", topic)
+}
+
+type tailRecord struct {
+	Offset    int64  `json:"offset"`
+	Timestamp int64  `json:"timestamp"`
+	Key       string `json:"key"`
+	Value     string `json:"value"`
+	Encoding  string `json:"encoding"` // "utf8", "hex" (not valid UTF-8; first 256 bytes), or "compressed"
+	Note      string `json:"note,omitempty"`
+}
+
+var codecNames = []string{"none", "gzip", "snappy", "lz4", "zstd"}
+
+// showBytes renders a key or value for the page: text if it is UTF-8, else hex.
+func showBytes(b []byte) (string, string) {
+	if b == nil {
+		return "", "null"
+	}
+	if utf8.Valid(b) {
+		if len(b) > 4096 {
+			return string(b[:4096]) + "…", "utf8"
+		}
+		return string(b), "utf8"
+	}
+	if len(b) > 256 {
+		return hex.EncodeToString(b[:256]) + "…", "hex"
+	}
+	return hex.EncodeToString(b), "hex"
+}
+
