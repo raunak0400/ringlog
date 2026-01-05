@@ -216,3 +216,101 @@ func (s *Server) listOffsets(ctx context.Context, addr string, ts int64, parts m
 	return out, nil
 }
 
+func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
+	began := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	ov := overview{Version: s.cfg.Version}
+	sn, err := s.snapshot(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": err.Error()})
+		return
+	}
+	ov.NodeID, ov.ClusterID = sn.nodeID, sn.cluster
+	ov.Ready, ov.Reason = sn.readiness()
+	for _, g := range sn.groups {
+		ov.Local = append(ov.Local, localGroupView{Name: g.name, Role: g.role, Term: g.term, Leader: g.leader,
+			HighWatermark: g.hw, LogEnd: g.end, SizeBytes: g.size, Segments: g.segments})
+	}
+	md, err := s.metadata(ctx)
+	if err != nil {
+		ov.Errors = append(ov.Errors, "metadata: "+err.Error())
+		ov.TookMs = time.Since(began).Milliseconds()
+		writeJSON(w, http.StatusOK, ov)
+		return
+	}
+	addrs := brokerAddrs(md)
+	for _, b := range md.Brokers {
+		ov.Brokers = append(ov.Brokers, brokerView{ID: b.NodeId, Host: b.Host, Port: b.Port, Controller: b.NodeId == md.ControllerId})
+	}
+	sort.Slice(ov.Brokers, func(i, j int) bool { return ov.Brokers[i].ID < ov.Brokers[j].ID })
+
+	// Offsets: one request per leader for the latest offsets (the high watermark)
+	// and one for the earliest.
+	byLeader := map[int32]map[string][]int32{}
+	for _, t := range md.Topics {
+		if t.Name == nil {
+			continue
+		}
+		for _, p := range t.Partitions {
+			if p.ErrorCode == 0 && p.LeaderId >= 0 {
+				if byLeader[p.LeaderId] == nil {
+					byLeader[p.LeaderId] = map[string][]int32{}
+				}
+				byLeader[p.LeaderId][*t.Name] = append(byLeader[p.LeaderId][*t.Name], p.PartitionIndex)
+			}
+		}
+	}
+	latest := map[string]map[int32]int64{}
+	earliest := map[string]map[int32]int64{}
+	leaders := make([]int32, 0, len(byLeader))
+	for id := range byLeader {
+		leaders = append(leaders, id)
+	}
+	sort.Slice(leaders, func(i, j int) bool { return leaders[i] < leaders[j] })
+	for _, id := range leaders {
+		for _, kind := range []struct {
+			ts  int64
+			out map[string]map[int32]int64
+		}{{-1, latest}, {-2, earliest}} {
+			got, err := s.listOffsets(ctx, addrs[id], kind.ts, byLeader[id])
+			if err != nil {
+				ov.Errors = append(ov.Errors, fmt.Sprintf("offsets from node %d: %v", id, err))
+				continue
+			}
+			for name, parts := range got {
+				if kind.out[name] == nil {
+					kind.out[name] = map[int32]int64{}
+				}
+				for p, off := range parts {
+					kind.out[name][p] = off
+				}
+			}
+		}
+	}
+	for _, t := range md.Topics {
+		if t.Name == nil {
+			continue
+		}
+		tv := topicView{Name: *t.Name, ID: hex.EncodeToString(t.TopicId[:]), Internal: t.IsInternal, Error: errName(t.ErrorCode)}
+		for _, p := range t.Partitions {
+			pv := partitionView{Partition: p.PartitionIndex, Leader: p.LeaderId, LeaderEpoch: p.LeaderEpoch,
+				Replicas: p.ReplicaNodes, ISR: p.IsrNodes, LogStart: -1, HighWatermark: -1, Error: errName(p.ErrorCode)}
+			if v, ok := latest[*t.Name][p.PartitionIndex]; ok {
+				pv.HighWatermark = v
+			}
+			if v, ok := earliest[*t.Name][p.PartitionIndex]; ok {
+				pv.LogStart = v
+			}
+			tv.Partitions = append(tv.Partitions, pv)
+		}
+		sort.Slice(tv.Partitions, func(i, j int) bool { return tv.Partitions[i].Partition < tv.Partitions[j].Partition })
+		ov.Topics = append(ov.Topics, tv)
+	}
+	sort.Slice(ov.Topics, func(i, j int) bool { return ov.Topics[i].Name < ov.Topics[j].Name })
+
+	ov.Groups, ov.Errors = s.consumerGroups(ctx, md, addrs, latest, ov.Errors)
+	ov.TookMs = time.Since(began).Milliseconds()
+	writeJSON(w, http.StatusOK, ov)
+}
+
