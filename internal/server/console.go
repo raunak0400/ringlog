@@ -434,3 +434,148 @@ func showBytes(b []byte) (string, string) {
 	return hex.EncodeToString(b), "hex"
 }
 
+// apiTail reads a partition from an offset (a long poll of up to one second) and
+// returns its records. offset=-1 starts a few records before the end.
+func (s *Server) apiTail(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	q := r.URL.Query()
+	topic := q.Get("topic")
+	partition, err1 := strconv.Atoi(q.Get("partition"))
+	offset, err2 := strconv.ParseInt(q.Get("offset"), 10, 64)
+	if topic == "" || err1 != nil || err2 != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "want topic, partition and offset"})
+		return
+	}
+	addr, err := s.leaderOf(ctx, topic, int32(partition))
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"error": err.Error(), "next_offset": offset})
+		return
+	}
+	if offset < 0 {
+		ends, err := s.listOffsets(ctx, addr, -1, map[string][]int32{topic: {int32(partition)}})
+		starts, err2 := s.listOffsets(ctx, addr, -2, map[string][]int32{topic: {int32(partition)}})
+		if err != nil || err2 != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"error": fmt.Sprint(err, err2), "next_offset": offset})
+			return
+		}
+		offset = max(ends[topic][int32(partition)]-10, starts[topic][int32(partition)], 0)
+	}
+	req := &kmsg.FetchRequest{}
+	req.SetDefaults()
+	req.ReplicaId, req.MaxWaitMs, req.MinBytes, req.MaxBytes = -1, 1000, 1, 1<<20
+	req.Topics = []kmsg.FetchRequestFetchTopic{{Topic: topic, Partitions: []kmsg.FetchRequestFetchPartition{{
+		Partition: int32(partition), CurrentLeaderEpoch: -1, FetchOffset: offset, LastFetchedEpoch: -1, LogStartOffset: -1, PartitionMaxBytes: 1 << 20}}}}
+	resp, err := s.kafka().Do(ctx, addr, kmsg.KeyFetch, vFetch, req)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"error": err.Error(), "next_offset": offset})
+		return
+	}
+	fr := resp.(*kmsg.FetchResponse)
+	if len(fr.Responses) != 1 || len(fr.Responses[0].Partitions) != 1 {
+		writeJSON(w, http.StatusOK, map[string]any{"error": "unexpected fetch response", "next_offset": offset})
+		return
+	}
+	pd := fr.Responses[0].Partitions[0]
+	out := map[string]any{"high_watermark": pd.HighWatermark, "log_start": pd.LogStartOffset, "leader_address": addr}
+	if pd.ErrorCode != 0 {
+		out["error"], out["next_offset"] = errName(pd.ErrorCode), offset
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+	var recs []tailRecord
+	next := offset
+	for rest := pd.Records; len(rest) > 0; {
+		h, err := record.ParseHeader(rest)
+		if err != nil || h.Size() > len(rest) {
+			break // a partial batch at the end of the response
+		}
+		batch := rest[:h.Size()]
+		rest = rest[h.Size():]
+		if h.LastOffset() < next {
+			continue
+		}
+		switch {
+		case h.IsControl():
+		case h.Codec() != 0:
+			// The broker never decompresses (docs/DESIGN.md 4.5), and neither does
+			// its console: a compressed batch is shown as what it is.
+			codec := "codec " + strconv.Itoa(h.Codec())
+			if h.Codec() < len(codecNames) {
+				codec = codecNames[h.Codec()]
+			}
+			recs = append(recs, tailRecord{Offset: h.BaseOffset, Timestamp: h.BaseTimestamp, Encoding: "compressed",
+				Note: fmt.Sprintf("%s batch: offsets %d to %d, %d records", codec, h.BaseOffset, h.LastOffset(), h.RecordCount)})
+		default:
+			record.EachRecord(batch, func(rc record.Record) bool {
+				off := h.BaseOffset + int64(rc.OffsetDelta)
+				if off < next {
+					return true
+				}
+				tr := tailRecord{Offset: off, Timestamp: h.BaseTimestamp + rc.TimestampDelta}
+				var kenc string
+				tr.Key, kenc = showBytes(rc.Key)
+				tr.Value, tr.Encoding = showBytes(rc.Value)
+				if kenc == "hex" {
+					tr.Note = "key shown in hex"
+				}
+				recs = append(recs, tr)
+				return true
+			})
+		}
+		next = h.NextOffset()
+		if len(recs) >= 200 {
+			break
+		}
+	}
+	out["records"], out["next_offset"] = recs, next
+	writeJSON(w, http.StatusOK, out)
+}
+
+type produceForm struct {
+	Topic     string  `json:"topic"`
+	Partition int32   `json:"partition"`
+	Key       *string `json:"key"`
+	Value     string  `json:"value"`
+}
+
+// apiProduce writes one record with acks=all to a partition's leader.
+func (s *Server) apiProduce(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	var f produceForm
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&f); err != nil || f.Topic == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "want JSON {topic, partition, key, value}"})
+		return
+	}
+	addr, err := s.leaderOf(ctx, f.Topic, f.Partition)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"error": err.Error()})
+		return
+	}
+	rec := record.SimpleRecord{Value: []byte(f.Value)}
+	if f.Key != nil {
+		rec.Key = []byte(*f.Key)
+	}
+	req := &kmsg.ProduceRequest{}
+	req.SetDefaults()
+	req.Acks, req.TimeoutMs = -1, 10000
+	req.TopicData = []kmsg.ProduceRequestTopicProduceData{{Name: f.Topic,
+		PartitionData: []kmsg.ProduceRequestPartitionProduceData{{Index: f.Partition, Records: record.Build(time.Now().UnixMilli(), false, []record.SimpleRecord{rec})}}}}
+	resp, err := s.kafka().Do(ctx, addr, kmsg.KeyProduce, vProduce, req)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"error": err.Error()})
+		return
+	}
+	pr := resp.(*kmsg.ProduceResponse)
+	if len(pr.Responses) != 1 || len(pr.Responses[0].PartitionResponses) != 1 {
+		writeJSON(w, http.StatusOK, map[string]any{"error": "unexpected produce response"})
+		return
+	}
+	p := pr.Responses[0].PartitionResponses[0]
+	if p.ErrorCode != 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"error": errName(p.ErrorCode)})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"offset": p.BaseOffset, "leader_address": addr})
+}
