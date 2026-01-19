@@ -127,3 +127,112 @@ func (c *testCluster) waitFor(what string, cond func() bool) {
 	}
 }
 
+// TestThreeNodeCluster runs three real servers on loopback: a topic is created
+// through the controller, records are produced with acks=all, the partition's
+// leader is stopped, a new leader takes over and accepts more, and every record is
+// read back from it in order. The stopped node then rejoins.
+func TestThreeNodeCluster(t *testing.T) {
+	c := &testCluster{t: t, ports: freePorts(t, 6), nodes: make([]*Server, 3)}
+	for i := 0; i < 3; i++ {
+		c.dirs = append(c.dirs, t.TempDir())
+	}
+	for i := 0; i < 3; i++ {
+		c.start(i)
+	}
+	defer func() {
+		for i := range c.nodes {
+			c.stop(i)
+		}
+	}()
+	const topic = "replicated"
+	var controller, leader int32
+	c.waitFor("a metadata leader", func() bool { controller, _ = c.metadata(topic); return controller >= 1 })
+	c.waitFor("the topic to be created", func() bool {
+		controller, _ = c.metadata(topic)
+		if controller < 1 || c.nodes[controller-1] == nil {
+			return false
+		}
+		req := &kmsg.CreateTopicsRequest{}
+		req.SetDefaults()
+		req.TimeoutMs = 5000
+		req.Topics = []kmsg.CreateTopicsRequestCreatableTopic{{Name: topic, NumPartitions: 1, ReplicationFactor: 3}}
+		var resp kmsg.CreateTopicsResponse
+		c.call(int(controller-1), 5, req, &resp)
+		return len(resp.Topics) == 1 && (resp.Topics[0].ErrorCode == 0 || resp.Topics[0].ErrorCode == 36)
+	})
+	produce := func(first, count int) {
+		t.Helper()
+		for i := first; i < first+count; i++ {
+			c.waitFor(fmt.Sprintf("record %d to be acknowledged", i), func() bool {
+				_, leader = c.metadata(topic)
+				if leader < 1 || c.nodes[leader-1] == nil {
+					return false
+				}
+				b := record.Build(time.Now().UnixMilli(), false, []record.SimpleRecord{{Key: []byte(fmt.Sprintf("k-%d", i)), Value: []byte("v")}})
+				record.SetProducer(b, 7, 0, int32(i)) // idempotent: a retry after a lost answer is not stored twice
+				var resp kmsg.ProduceResponse
+				c.call(int(leader-1), 9, produceTo(topic, b), &resp)
+				return resp.Responses[0].PartitionResponses[0].ErrorCode == 0
+			})
+		}
+	}
+	produce(0, 20)
+	old := leader
+	c.stop(int(old - 1))
+	c.waitFor("a new leader", func() bool { _, leader = c.metadata(topic); return leader >= 1 && leader != old })
+	produce(20, 20)
+	// Read everything back from the new leader.
+	var keys []string
+	c.waitFor("all 40 records to be readable", func() bool {
+		_, leader = c.metadata(topic)
+		if leader < 1 || c.nodes[leader-1] == nil {
+			return false
+		}
+		keys = keys[:0]
+		var resp kmsg.FetchResponse
+		c.call(int(leader-1), 11, fetch(topic, 0, 100), &resp)
+		pd := resp.Responses[0].Partitions[0]
+		if pd.ErrorCode != 0 {
+			return false
+		}
+		for rest := pd.Records; len(rest) > 0; {
+			h, err := record.ParseHeader(rest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			record.EachRecord(rest[:h.Size()], func(r record.Record) bool {
+				if h.BaseOffset+int64(r.OffsetDelta) != int64(len(keys)) {
+					t.Fatalf("offset %d follows %d records", h.BaseOffset+int64(r.OffsetDelta), len(keys))
+				}
+				keys = append(keys, string(r.Key))
+				return true
+			})
+			rest = rest[h.Size():]
+		}
+		return len(keys) >= 40
+	})
+	for i, k := range keys {
+		if k != fmt.Sprintf("k-%d", i) {
+			t.Fatalf("offset %d holds %s", i, k)
+		}
+	}
+	if len(keys) != 40 {
+		t.Fatalf("%d records in the log, want 40", len(keys))
+	}
+	// The stopped node comes back and the cluster keeps working with all three.
+	c.start(int(old - 1))
+	produce(40, 5)
+}
+
+func produceTo(topic string, b []byte) *kmsg.ProduceRequest {
+	return &kmsg.ProduceRequest{Acks: -1, TimeoutMs: 3000, TopicData: []kmsg.ProduceRequestTopicProduceData{{
+		Name: topic, PartitionData: []kmsg.ProduceRequestPartitionProduceData{{Index: 0, Records: b}}}}}
+}
+
+// testLogger discards the servers' logs unless RINGLOG_TEST_LOG is set.
+func testLogger() *slog.Logger {
+	if os.Getenv("RINGLOG_TEST_LOG") != "" {
+		return slog.New(slog.NewTextHandler(os.Stderr, nil))
+	}
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
