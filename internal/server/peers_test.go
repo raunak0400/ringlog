@@ -292,3 +292,105 @@ func TestRollingRestartWhenReplacedPeersVanish(t *testing.T) {
 	}
 }
 
+func rollingWithVanishingPeers(t *testing.T, fin bool) {
+	const n = 3
+	c := &testCluster{t: t, ports: freePorts(t, 2*n), nodes: make([]*Server, n)}
+	for i := 0; i < n; i++ {
+		c.dirs = append(c.dirs, t.TempDir())
+	}
+	proxies := make([][]*linkProxy, n)
+	for i := range proxies {
+		proxies[i] = make([]*linkProxy, n)
+		for j := 0; j < n; j++ {
+			if i != j {
+				proxies[i][j] = newLinkProxy(t, fmt.Sprintf("127.0.0.1:%d", c.ports[n+j]))
+			}
+		}
+	}
+	c.peerAddr = func(from, to int) string { return proxies[from][to].ln.Addr().String() }
+	for i := 0; i < n; i++ {
+		c.start(i)
+	}
+	defer func() {
+		for i := range c.nodes {
+			c.stop(i)
+		}
+	}()
+	// The election timeout is 200 ms (testCluster.start): an election takes at most
+	// 400 ms plus a retry after a split vote. Eight seconds is twenty times that and
+	// still far below "never".
+	const bound = 8 * time.Second
+	within := func(what string, cond func() (bool, string)) {
+		t.Helper()
+		deadline := time.Now().Add(bound)
+		why := ""
+		for {
+			ok, w := cond()
+			if ok {
+				return
+			}
+			why = w
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: not within %s (last reason: %s)", what, bound, why)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	ready := func(nodes ...int) func() (bool, string) {
+		return func() (bool, string) {
+			for _, i := range nodes {
+				if ok, why := c.liveAndReady(i); !ok {
+					return false, fmt.Sprintf("node %d: %s", i+1, why)
+				}
+			}
+			return true, ""
+		}
+	}
+	const topic = "rolling"
+	c.waitFor("the topic to be created", func() bool {
+		controller, _ := c.metadata(topic)
+		if controller < 1 || c.nodes[controller-1] == nil {
+			return false
+		}
+		req := &kmsg.CreateTopicsRequest{}
+		req.SetDefaults()
+		req.TimeoutMs = 5000
+		req.Topics = []kmsg.CreateTopicsRequestCreatableTopic{{Name: topic, NumPartitions: 1, ReplicationFactor: 3}}
+		var resp kmsg.CreateTopicsResponse
+		c.call(int(controller-1), 5, req, &resp)
+		return len(resp.Topics) == 1 && (resp.Topics[0].ErrorCode == 0 || resp.Topics[0].ErrorCode == 36)
+	})
+	seq := int32(0)
+	acked := func() (bool, string) {
+		_, leader := c.metadata(topic)
+		if leader < 1 || c.nodes[leader-1] == nil {
+			return false, fmt.Sprintf("the topic's leader is %d", leader)
+		}
+		b := record.Build(time.Now().UnixMilli(), false, []record.SimpleRecord{{Key: []byte(fmt.Sprint(seq)), Value: []byte("v")}})
+		record.SetProducer(b, 7, 0, seq)
+		var resp kmsg.ProduceResponse
+		c.call(int(leader-1), 9, produceTo(topic, b), &resp)
+		if code := resp.Responses[0].PartitionResponses[0].ErrorCode; code != 0 {
+			return false, fmt.Sprintf("produce to node %d: error %d", leader, code)
+		}
+		seq++
+		return true, ""
+	}
+	within("all three ready at the start", ready(0, 1, 2))
+	within("a record acknowledged at the start", acked)
+	for _, j := range []int{2, 1, 0} { // a StatefulSet replaces the highest ordinal first
+		var others []int
+		for i := 0; i < n; i++ {
+			if i != j {
+				others = append(others, i)
+				proxies[i][j].vanish(fin, 300*time.Millisecond)
+			}
+		}
+		c.stop(j)
+		within(fmt.Sprintf("with node %d stopped, the other two ready", j+1), ready(others...))
+		within(fmt.Sprintf("with node %d stopped, a record acknowledged", j+1), acked)
+		c.start(j)
+		within(fmt.Sprintf("after node %d restarted, all three ready", j+1), ready(0, 1, 2))
+		within(fmt.Sprintf("after node %d restarted, a record acknowledged", j+1), acked)
+	}
+}
