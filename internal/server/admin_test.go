@@ -104,3 +104,130 @@ func parseMetrics(t *testing.T, text []byte) map[string]float64 {
 	return out
 }
 
+// TestAdminSingleNode exercises the admin listener of a single-node broker: health,
+// readiness, the metrics a scrape returns, and the console's API (overview,
+// produce, live tail), against what a Kafka client did to the broker.
+func TestAdminSingleNode(t *testing.T) {
+	cc := core.DefaultConfig()
+	cc.GroupInitialRebalanceDelayMs = 0
+	port := freePorts(t, 1)[0]
+	cc.AdvertisedPort = int32(port) // as `ringlog start` does: clients are told the listen address
+	srv, err := Start(Config{Listen: fmt.Sprintf("127.0.0.1:%d", port), DataDir: t.TempDir(), Core: cc, Logger: testLogger(),
+		AdminListen: "127.0.0.1:0", Version: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	base := "http://" + srv.AdminAddr().String()
+
+	if code, body := httpGet(t, base+"/healthz"); code != 200 {
+		t.Fatalf("/healthz: %d %s", code, body)
+	}
+	waitUntil(t, "readiness", func() bool { code, _ := httpGet(t, base+"/readyz"); return code == 200 })
+
+	// A topic, created by a Kafka client.
+	c := dial(t, srv)
+	c.send(7, &kmsg.CreateTopicsRequest{TimeoutMs: 5000, Topics: []kmsg.CreateTopicsRequestCreatableTopic{{Name: "orders", NumPartitions: 2, ReplicationFactor: 1}}})
+	var ct kmsg.CreateTopicsResponse
+	c.recv(kmsg.KeyCreateTopics, 7, &ct)
+	if ct.Topics[0].ErrorCode != 0 {
+		t.Fatalf("create topic: error %d", ct.Topics[0].ErrorCode)
+	}
+
+	// Three records through the console's produce form.
+	for i := 0; i < 3; i++ {
+		var res struct {
+			Offset int64  `json:"offset"`
+			Error  string `json:"error"`
+		}
+		key := fmt.Sprintf("k%d", i)
+		httpJSON(t, "POST", base+"/api/produce", map[string]any{"topic": "orders", "partition": 1, "key": key, "value": fmt.Sprintf("value %d", i)}, &res)
+		if res.Error != "" || res.Offset != int64(i) {
+			t.Fatalf("produce %d: offset %d, error %q", i, res.Offset, res.Error)
+		}
+	}
+	// And read back through the live tail, from the start and from "near the end".
+	var tail struct {
+		Records []tailRecord `json:"records"`
+		Next    int64        `json:"next_offset"`
+		Error   string       `json:"error"`
+	}
+	httpJSON(t, "GET", base+"/api/tail?topic=orders&partition=1&offset=0", nil, &tail)
+	if tail.Error != "" || len(tail.Records) != 3 || tail.Next != 3 || tail.Records[2].Key != "k2" || tail.Records[2].Value != "value 2" {
+		t.Fatalf("tail: %+v", tail)
+	}
+	httpJSON(t, "GET", base+"/api/tail?topic=orders&partition=1&offset=-1", nil, &tail)
+	if len(tail.Records) != 3 || tail.Records[0].Offset != 0 {
+		t.Fatalf("tail from the end: %+v", tail)
+	}
+
+	// A consumer group that committed offset 1 of partition 1: lag 2.
+	kc := kclient.New("admin-test")
+	defer kc.Close()
+	ctx := context.Background()
+	commit := &kmsg.OffsetCommitRequest{}
+	commit.SetDefaults()
+	commit.GroupId, commit.GenerationIdOrMemberEpoch, commit.MemberId = "billing", -1, ""
+	commit.Topics = []kmsg.OffsetCommitRequestTopic{{Name: "orders", Partitions: []kmsg.OffsetCommitRequestPartition{{PartitionIndex: 1, CommittedOffset: 1, CommittedLeaderEpoch: -1}}}}
+	waitUntil(t, "an offset commit", func() bool {
+		resp, err := kc.Do(ctx, srv.Addr().String(), kmsg.KeyOffsetCommit, 8, commit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := resp.(*kmsg.OffsetCommitResponse)
+		return len(r.Topics) == 1 && r.Topics[0].Partitions[0].ErrorCode == 0
+	})
+
+	var ov overview
+	httpJSON(t, "GET", base+"/api/overview", nil, &ov)
+	if !ov.Ready || ov.NodeID != 1 || len(ov.Brokers) != 1 || len(ov.Errors) != 0 {
+		t.Fatalf("overview: %+v", ov)
+	}
+	var orders *topicView
+	for i := range ov.Topics {
+		if ov.Topics[i].Name == "orders" {
+			orders = &ov.Topics[i]
+		}
+	}
+	if orders == nil || len(orders.Partitions) != 2 || orders.Partitions[1].HighWatermark != 3 || orders.Partitions[0].HighWatermark != 0 ||
+		orders.Partitions[1].Leader != 1 || orders.Partitions[1].LogStart != 0 {
+		t.Fatalf("overview of the topic: %+v", orders)
+	}
+	if len(ov.Groups) != 1 || ov.Groups[0].ID != "billing" || len(ov.Groups[0].Offsets) != 1 || ov.Groups[0].Offsets[0].Lag != 2 || ov.Groups[0].TotalLag != 2 {
+		t.Fatalf("overview of the groups: %+v", ov.Groups)
+	}
+
+	// The metrics agree.
+	code, body := httpGet(t, base+"/metrics")
+	if code != 200 {
+		t.Fatalf("/metrics: %d", code)
+	}
+	m := parseMetrics(t, body)
+	want := map[string]float64{
+		`ringlog_ready`: 1,
+		`ringlog_high_watermark{raft_group="orders-1",topic="orders",partition="1",node="1"}`:   3,
+		`ringlog_consumer_group_lag{group="billing",topic="orders",partition="1"}`:              2,
+		`ringlog_consumer_group_committed_offset{group="billing",topic="orders",partition="1"}`: 1,
+		`ringlog_raft_is_leader{raft_group="metadata",topic="",partition="-1",node="1"}`:        1,
+		`ringlog_request_duration_seconds_count{api="CreateTopics"}`:                            1,
+		`ringlog_request_duration_seconds_bucket{api="CreateTopics",le="+Inf"}`:                 1,
+		`ringlog_log_end_offset{raft_group="orders-1",topic="orders",partition="1",node="1"}`:   3,
+		`ringlog_requests_total{api="CreateTopics"}`:                                            1,
+	}
+	for k, v := range want {
+		if got, ok := m[k]; !ok || got != v {
+			t.Errorf("metric %s = %v (present: %v), want %v", k, got, ok, v)
+		}
+	}
+	for _, k := range []string{`ringlog_requests_total{api="Produce"}`, `ringlog_requests_total{api="Fetch"}`, `ringlog_client_received_bytes_total`,
+		`ringlog_client_sent_bytes_total`, `ringlog_log_size_bytes{raft_group="orders-1",topic="orders",partition="1",node="1"}`,
+		`ringlog_batches_appended_total`} {
+		if m[k] <= 0 {
+			t.Errorf("metric %s = %v, want more than 0", k, m[k])
+		}
+	}
+	if t.Failed() {
+		t.Logf("metrics:\n%s", body)
+	}
+}
+
