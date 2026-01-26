@@ -231,3 +231,109 @@ func TestAdminSingleNode(t *testing.T) {
 	}
 }
 
+// TestAdminCluster runs three servers with admin listeners: each becomes ready,
+// and the console on any node shows the whole cluster and can produce to a
+// partition whose leader is another node.
+func TestAdminCluster(t *testing.T) {
+	c := &testCluster{t: t, ports: freePorts(t, 6), nodes: make([]*Server, 3), admin: true}
+	for i := 0; i < 3; i++ {
+		c.dirs = append(c.dirs, t.TempDir())
+	}
+	for i := 0; i < 3; i++ {
+		c.start(i)
+	}
+	defer func() {
+		for i := range c.nodes {
+			c.stop(i)
+		}
+	}()
+	urls := func() []string {
+		var out []string
+		for _, n := range c.nodes {
+			out = append(out, "http://"+n.AdminAddr().String())
+		}
+		return out
+	}
+	for i, u := range urls() {
+		waitUntil(t, fmt.Sprintf("node %d to be ready", i+1), func() bool { code, _ := httpGet(t, u+"/readyz"); return code == 200 })
+	}
+	var controller int32
+	c.waitFor("the topic to be created", func() bool {
+		controller, _ = c.metadata("spread")
+		if controller < 1 {
+			return false
+		}
+		req := &kmsg.CreateTopicsRequest{}
+		req.SetDefaults()
+		req.TimeoutMs = 5000
+		req.Topics = []kmsg.CreateTopicsRequestCreatableTopic{{Name: "spread", NumPartitions: 3, ReplicationFactor: 3}}
+		var resp kmsg.CreateTopicsResponse
+		c.call(int(controller-1), 5, req, &resp)
+		return len(resp.Topics) == 1 && (resp.Topics[0].ErrorCode == 0 || resp.Topics[0].ErrorCode == 36)
+	})
+	// Every partition has a leader, and every node's console says the same.
+	var leaders [3]int32
+	c.waitFor("leaders for every partition", func() bool {
+		var ov overview
+		httpJSON(t, "GET", urls()[0]+"/api/overview", nil, &ov)
+		for _, tv := range ov.Topics {
+			if tv.Name == "spread" && len(tv.Partitions) == 3 {
+				for i, p := range tv.Partitions {
+					if p.Leader < 1 || p.HighWatermark < 0 {
+						return false
+					}
+					leaders[i] = p.Leader
+				}
+				return len(ov.Brokers) == 3
+			}
+		}
+		return false
+	})
+	// Produce through each node's console to every partition, wherever its leader is.
+	for i, u := range urls() {
+		for p := int32(0); p < 3; p++ {
+			c.waitFor("a produce through the console", func() bool {
+				var res struct {
+					Offset int64  `json:"offset"`
+					Error  string `json:"error"`
+				}
+				httpJSON(t, "POST", u+"/api/produce", map[string]any{"topic": "spread", "partition": p, "value": fmt.Sprintf("from node %d", i+1)}, &res)
+				return res.Error == ""
+			})
+		}
+	}
+	c.waitFor("every node's console to show three records per partition", func() bool {
+		for _, u := range urls() {
+			var ov overview
+			httpJSON(t, "GET", u+"/api/overview", nil, &ov)
+			for _, tv := range ov.Topics {
+				if tv.Name != "spread" {
+					continue
+				}
+				for _, p := range tv.Partitions {
+					if p.HighWatermark != 3 {
+						return false
+					}
+				}
+			}
+		}
+		return true
+	})
+	// Metrics on each node: exactly one node leads each partition.
+	for p := 0; p < 3; p++ {
+		leading := 0
+		for i, u := range urls() {
+			_, body := httpGet(t, u+"/metrics")
+			m := parseMetrics(t, body)
+			key := fmt.Sprintf(`ringlog_raft_is_leader{raft_group="spread-%d",topic="spread",partition="%d",node="%d"}`, p, p, i+1)
+			v, ok := m[key]
+			if !ok {
+				t.Fatalf("node %d has no %s", i+1, key)
+			}
+			leading += int(v)
+		}
+		if leading != 1 {
+			t.Errorf("partition %d: %d nodes say they lead it", p, leading)
+		}
+	}
+}
