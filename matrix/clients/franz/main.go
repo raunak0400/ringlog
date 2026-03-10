@@ -222,3 +222,175 @@ func main() {
 	}
 }
 
+// groupRebalance runs three members of one group in this process: A and B join,
+// then C joins, then A leaves. After each change it waits for the assignment to
+// settle and records who owns what. All the while every member consumes.
+func groupRebalance(ctx context.Context, base []kgo.Opt, a args) {
+	var mu sync.Mutex
+	owned := map[string]map[int32]bool{}
+	consumed := map[[2]int64]bool{}
+	clients := map[string]*kgo.Client{}
+	join := func(name string) {
+		mu.Lock()
+		owned[name] = map[int32]bool{}
+		mu.Unlock()
+		set := func(add bool) func(context.Context, *kgo.Client, map[string][]int32) {
+			return func(_ context.Context, _ *kgo.Client, m map[string][]int32) {
+				mu.Lock()
+				defer mu.Unlock()
+				for _, p := range m[a.Topic] {
+					if add {
+						owned[name][p] = true
+					} else {
+						delete(owned[name], p)
+					}
+				}
+			}
+		}
+		cl := must(kgo.NewClient(append(base, kgo.ConsumerGroup(a.Group), kgo.ConsumeTopics(a.Topic),
+			kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+			kgo.SessionTimeout(10*time.Second), kgo.HeartbeatInterval(time.Second), kgo.RebalanceTimeout(20*time.Second),
+			kgo.OnPartitionsAssigned(set(true)), kgo.OnPartitionsRevoked(set(false)), kgo.OnPartitionsLost(set(false)))...))
+		clients[name] = cl
+		go func() {
+			for {
+				fs := cl.PollFetches(ctx)
+				if fs.IsClientClosed() || ctx.Err() != nil {
+					return
+				}
+				mu.Lock()
+				fs.EachRecord(func(r *kgo.Record) { consumed[[2]int64{int64(r.Partition), r.Offset}] = true })
+				mu.Unlock()
+			}
+		}()
+	}
+	var phases []map[string][]int32
+	settle := func(live ...string) {
+		deadline := time.Now().Add(60 * time.Second)
+		stableSince := time.Time{}
+		for {
+			mu.Lock()
+			snap := map[string][]int32{}
+			total, ok := 0, true
+			seen := map[int32]bool{}
+			for _, name := range live {
+				for p := range owned[name] {
+					snap[name] = append(snap[name], p)
+					ok = ok && !seen[p]
+					seen[p] = true
+					total++
+				}
+				sort.Slice(snap[name], func(i, j int) bool { return snap[name][i] < snap[name][j] })
+				ok = ok && len(owned[name]) > 0
+			}
+			mu.Unlock()
+			if ok && total == int(a.Partitions) {
+				if stableSince.IsZero() {
+					stableSince = time.Now()
+				} else if time.Since(stableSince) > 1500*time.Millisecond {
+					phases = append(phases, snap)
+					return
+				}
+			} else {
+				stableSince = time.Time{}
+			}
+			if time.Now().After(deadline) {
+				fail(fmt.Errorf("assignment did not settle for members %v: %v", live, snap))
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	join("A")
+	join("B")
+	settle("A", "B")
+	join("C")
+	settle("A", "B", "C")
+	clients["A"].Close()
+	settle("B", "C")
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		mu.Lock()
+		n := len(consumed)
+		mu.Unlock()
+		if n >= a.Count || time.Now().After(deadline) {
+			clients["B"].Close()
+			clients["C"].Close()
+			result(map[string]any{"phases": phases, "consumed": n})
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func produce(ctx context.Context, base []kgo.Opt, a args, first, count int) int {
+	opts := append([]kgo.Opt{}, base...)
+	if !a.Idempotent {
+		opts = append(opts, kgo.DisableIdempotentWrite())
+	}
+	switch a.Acks {
+	case 0:
+		opts = append(opts, kgo.RequiredAcks(kgo.NoAck()))
+	case 1:
+		opts = append(opts, kgo.RequiredAcks(kgo.LeaderAck()))
+	default:
+		opts = append(opts, kgo.RequiredAcks(kgo.AllISRAcks()))
+	}
+	switch a.Codec {
+	case "gzip":
+		opts = append(opts, kgo.ProducerBatchCompression(kgo.GzipCompression()))
+	case "snappy":
+		opts = append(opts, kgo.ProducerBatchCompression(kgo.SnappyCompression()))
+	case "lz4":
+		opts = append(opts, kgo.ProducerBatchCompression(kgo.Lz4Compression()))
+	case "zstd":
+		opts = append(opts, kgo.ProducerBatchCompression(kgo.ZstdCompression()))
+	default:
+		opts = append(opts, kgo.ProducerBatchCompression(kgo.NoCompression()))
+	}
+	cl := must(kgo.NewClient(opts...))
+	defer cl.Close()
+	pad := strings.Repeat("x", a.Pad)
+	var recs []*kgo.Record
+	for i := first; i < first+count; i++ {
+		recs = append(recs, &kgo.Record{Topic: a.Topic, Key: []byte(fmt.Sprintf("k-%d", i)),
+			Value: []byte(fmt.Sprintf("%s-%d-%s", a.Topic, i, pad))})
+	}
+	res := cl.ProduceSync(ctx, recs...)
+	acked := 0
+	for _, r := range res {
+		fail(r.Err)
+		acked++
+	}
+	fail(cl.Flush(ctx))
+	return acked
+}
+
+func errName(err error) string {
+	var ke *kerr.Error
+	if errors.As(err, &ke) {
+		return ke.Message
+	}
+	return err.Error()
+}
+
+func must[T any](v T, err error) T {
+	fail(err)
+	return v
+}
+
+func result(m map[string]any) {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	b, _ := json.Marshal(m)
+	fmt.Println("RESULT " + string(b))
+	os.Exit(0)
+}
+
+func fail(err error) {
+	if err != nil {
+		fmt.Println("ERROR " + err.Error())
+		os.Exit(1)
+	}
+}
