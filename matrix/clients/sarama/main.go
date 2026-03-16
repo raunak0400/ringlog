@@ -271,3 +271,177 @@ func (h *handler) ConsumeClaim(s sarama.ConsumerGroupSession, c sarama.ConsumerG
 	}
 }
 
+// groupRebalance runs three members of one group in this process: A and B join,
+// then C joins, then A leaves. After each change it waits for the assignment to
+// settle and records who owns what. All the while every member consumes.
+func groupRebalance(brokers []string, a args) {
+	var mu sync.Mutex
+	owned := map[string][]int32{}
+	consumed := map[[2]int64]bool{}
+	stops := map[string]context.CancelFunc{}
+	groups := map[string]sarama.ConsumerGroup{}
+	join := func(name string) {
+		g := must(sarama.NewConsumerGroup(brokers, a.Group, groupConfig()))
+		ctx, cancel := context.WithCancel(context.Background())
+		stops[name], groups[name] = cancel, g
+		h := &handler{
+			setup: func(s sarama.ConsumerGroupSession) {
+				mu.Lock()
+				owned[name] = append([]int32(nil), s.Claims()[a.Topic]...)
+				mu.Unlock()
+			},
+			cleanup: func() {
+				mu.Lock()
+				owned[name] = nil
+				mu.Unlock()
+			},
+			each: func(_ sarama.ConsumerGroupSession, m *sarama.ConsumerMessage) {
+				mu.Lock()
+				consumed[[2]int64{int64(m.Partition), m.Offset}] = true
+				mu.Unlock()
+			},
+		}
+		go func() {
+			for ctx.Err() == nil {
+				if err := g.Consume(ctx, []string{a.Topic}, h); err != nil && ctx.Err() == nil {
+					fail(err)
+				}
+			}
+		}()
+	}
+	var phases []map[string][]int32
+	settle := func(live ...string) {
+		deadline := time.Now().Add(60 * time.Second)
+		var stableSince time.Time
+		for {
+			mu.Lock()
+			snap := map[string][]int32{}
+			seen := map[int32]bool{}
+			ok, total := true, 0
+			for _, name := range live {
+				snap[name] = append([]int32(nil), owned[name]...)
+				sort.Slice(snap[name], func(i, j int) bool { return snap[name][i] < snap[name][j] })
+				for _, p := range owned[name] {
+					ok = ok && !seen[p]
+					seen[p] = true
+					total++
+				}
+				ok = ok && len(owned[name]) > 0
+			}
+			mu.Unlock()
+			if ok && total == int(a.Partitions) {
+				if stableSince.IsZero() {
+					stableSince = time.Now()
+				} else if time.Since(stableSince) > 1500*time.Millisecond {
+					phases = append(phases, snap)
+					return
+				}
+			} else {
+				stableSince = time.Time{}
+			}
+			if time.Now().After(deadline) {
+				fail(fmt.Errorf("assignment did not settle for members %v: %v", live, snap))
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	leave := func(name string) {
+		stops[name]()
+		groups[name].Close()
+	}
+	join("A")
+	join("B")
+	settle("A", "B")
+	join("C")
+	settle("A", "B", "C")
+	leave("A")
+	settle("B", "C")
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		mu.Lock()
+		n := len(consumed)
+		mu.Unlock()
+		if n >= a.Count || time.Now().After(deadline) {
+			leave("B")
+			leave("C")
+			result(map[string]any{"phases": phases, "consumed": n})
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func produce(brokers []string, a args, first, count int) int {
+	cfg := config()
+	switch a.Acks {
+	case 0:
+		cfg.Producer.RequiredAcks = sarama.NoResponse
+	case 1:
+		cfg.Producer.RequiredAcks = sarama.WaitForLocal
+	default:
+		cfg.Producer.RequiredAcks = sarama.WaitForAll
+	}
+	switch a.Codec {
+	case "gzip":
+		cfg.Producer.Compression = sarama.CompressionGZIP
+	case "snappy":
+		cfg.Producer.Compression = sarama.CompressionSnappy
+	case "lz4":
+		cfg.Producer.Compression = sarama.CompressionLZ4
+	case "zstd":
+		cfg.Producer.Compression = sarama.CompressionZSTD
+	}
+	if a.Idempotent {
+		// Sarama's requirements for an idempotent producer.
+		cfg.Producer.Idempotent = true
+		cfg.Producer.RequiredAcks = sarama.WaitForAll
+		cfg.Producer.Retry.Max = 10
+		cfg.Net.MaxOpenRequests = 1
+		if cfg.Version.IsAtLeast(sarama.V0_11_0_0) == false {
+			cfg.Version = sarama.V0_11_0_0
+		}
+	}
+	p := must(sarama.NewSyncProducer(brokers, cfg))
+	pad := strings.Repeat("x", a.Pad)
+	var msgs []*sarama.ProducerMessage
+	for i := first; i < first+count; i++ {
+		msgs = append(msgs, &sarama.ProducerMessage{Topic: a.Topic,
+			Key:   sarama.StringEncoder(fmt.Sprintf("k-%d", i)),
+			Value: sarama.StringEncoder(fmt.Sprintf("%s-%d-%s", a.Topic, i, pad))})
+	}
+	fail(p.SendMessages(msgs))
+	fail(p.Close())
+	return len(msgs)
+}
+
+func errName(err error) string {
+	var te *sarama.TopicError
+	if errors.As(err, &te) {
+		err = te.Err
+	}
+	var ke sarama.KError
+	if errors.As(err, &ke) {
+		if ke == sarama.ErrTopicAlreadyExists {
+			return "TOPIC_ALREADY_EXISTS"
+		}
+		return fmt.Sprintf("KError(%d) %s", int16(ke), ke.Error())
+	}
+	return err.Error()
+}
+
+func must[T any](v T, err error) T {
+	fail(err)
+	return v
+}
+
+func result(m map[string]any) {
+	b, _ := json.Marshal(m)
+	fmt.Println("RESULT " + string(b))
+	os.Exit(0)
+}
+
+func fail(err error) {
+	if err != nil {
+		fmt.Println("ERROR " + err.Error())
+		os.Exit(1)
+	}
+}
