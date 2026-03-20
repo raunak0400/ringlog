@@ -1,0 +1,8 @@
+{
+  "name": "ringlog-matrix-kafkajs",
+  "private": true,
+  "description": "KafkaJS driver for the Ringlog client matrix",
+  "dependencies": {
+    "kafkajs": "2.2.4"
+  }
+}
