@@ -199,3 +199,127 @@ func startRinglogCluster(ctx context.Context, bin, runDir string, spread bool) (
 	return c, nil
 }
 
+// startKafkaCluster formats and starts three combined KRaft nodes with small
+// heaps. Nothing in the configuration ever deletes a log segment (Kafka on Windows
+// shuts down when it does).
+func startKafkaCluster(ctx context.Context, data, runDir string) (*cluster, error) {
+	home := kafkaHome(data)
+	if _, err := os.Stat(filepath.Join(home, "libs")); err != nil {
+		return nil, fmt.Errorf("Kafka not found at %s: run scripts/fetch-kafka.sh", home)
+	}
+	c := &cluster{name: "kafka"}
+	var voters []string
+	for i := 0; i < clusterNodes; i++ {
+		voters = append(voters, fmt.Sprintf("%d@127.0.0.1:%d", i+1, kafkaClusterPort+10+i))
+	}
+	var id [16]byte
+	rand.Read(id[:])
+	clusterID := base64.RawURLEncoding.EncodeToString(id[:])
+	for i := 0; i < clusterNodes; i++ {
+		n := &clusterNode{id: int32(i + 1), addr: fmt.Sprintf("127.0.0.1:%d", kafkaClusterPort+i), peerAddr: fmt.Sprintf("127.0.0.1:%d", kafkaClusterPort+10+i)}
+		logDir := filepath.Join(runDir, fmt.Sprintf("kafka-%d-logs", i+1))
+		os.MkdirAll(logDir, 0o755)
+		props := fmt.Sprintf(`process.roles=broker,controller
+node.id=%[1]d
+controller.quorum.voters=%[2]s
+listeners=PLAINTEXT://%[3]s,CONTROLLER://127.0.0.1:%[4]d
+advertised.listeners=PLAINTEXT://%[3]s
+inter.broker.listener.name=PLAINTEXT
+controller.listener.names=CONTROLLER
+listener.security.protocol.map=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+log.dirs=%[5]s
+num.partitions=1
+default.replication.factor=3
+min.insync.replicas=2
+auto.create.topics.enable=false
+offsets.topic.replication.factor=3
+offsets.topic.num.partitions=4
+transaction.state.log.replication.factor=3
+transaction.state.log.min.isr=2
+share.coordinator.state.topic.replication.factor=3
+share.coordinator.state.topic.min.isr=2
+group.initial.rebalance.delay.ms=0
+log.retention.ms=-1
+log.retention.bytes=-1
+log.segment.bytes=1073741824
+`, i+1, strings.Join(voters, ","), n.addr, kafkaClusterPort+10+i, filepath.ToSlash(filepath.Join(runDir, fmt.Sprintf("kafka-%d-data", i+1))))
+		propsPath := filepath.Join(runDir, fmt.Sprintf("kafka-%d.properties", i+1))
+		if err := os.WriteFile(propsPath, []byte(props), 0o644); err != nil {
+			return nil, err
+		}
+		format := javaCmd(ctx, data, "128m", "kafka.tools.StorageTool", "format", "-t", clusterID, "-c", propsPath)
+		if out, err := format.CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("kafka-storage format (node %d): %v\n%s", i+1, err, out)
+		}
+		n.launch = func() error {
+			cmd := exec.Command(javaExe(), "-Xms128m", "-Xmx256m", "-server", "-XX:+UseG1GC", "-Djava.awt.headless=true",
+				"-Dkafka.logs.dir="+logDir,
+				"-Dlog4j2.configurationFile="+fileURL(filepath.Join(home, "config", "log4j2.yaml")),
+				"-cp", filepath.Join(home, "libs", "*"), "kafka.Kafka", propsPath)
+			lf, err := os.OpenFile(filepath.Join(runDir, fmt.Sprintf("kafka-%d-stdout.log", n.id)), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+			if err != nil {
+				return err
+			}
+			cmd.Stdout, cmd.Stderr = lf, lf
+			pr, err := startProc(cmd)
+			if err != nil {
+				lf.Close()
+				return err
+			}
+			n.proc, n.logFile = pr, lf
+			pr.logs, pr.ports = []string{lf.Name(), filepath.Join(logDir, "server.log")}, []string{n.addr, n.peerAddr}
+			return nil // a node of a quorum only opens its broker port once the quorum exists
+		}
+		c.nodes = append(c.nodes, n)
+	}
+	if err := c.checkPortsFree(); err != nil {
+		return nil, err
+	}
+	for _, n := range c.nodes {
+		if err := n.launch(); err != nil {
+			c.stop()
+			return nil, fmt.Errorf("start kafka node %d: %w", n.id, err)
+		}
+	}
+	for _, n := range c.nodes {
+		if err := waitPort(ctx, n.proc, n.addr, 120*time.Second); err != nil {
+			c.stop()
+			return nil, fmt.Errorf("kafka node %d (run directory %s): %w", n.id, runDir, err)
+		}
+	}
+	return c, nil
+}
+
+// restart brings a killed node back and waits for its client port.
+func (c *cluster) restart(ctx context.Context, n *clusterNode) error {
+	if err := n.launch(); err != nil {
+		return err
+	}
+	return waitPort(ctx, n.proc, n.addr, 120*time.Second)
+}
+
+// ---------------------------------------------------------------- the failover cell
+
+const (
+	failoverCount  = 300
+	failoverPaceMs = 20
+	// The leader is killed once the log shows the client is in mid-stream: at
+	// least this many records written, and well short of all of them.
+	failoverKillAfter = 30
+)
+
+// progress returns the partition's current end offset, or -1 if it cannot be read
+// right now.
+func (c *cluster) progress(ctx context.Context, adm *kadm.Client, topic string) int64 {
+	tctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	offs, err := adm.ListEndOffsets(tctx, topic)
+	if err != nil {
+		return -1
+	}
+	if o, ok := offs.Lookup(topic, 0); ok && o.Err == nil {
+		return o.Offset
+	}
+	return -1
+}
+
