@@ -323,3 +323,171 @@ func (c *cluster) progress(ctx context.Context, adm *kadm.Client, topic string) 
 	return -1
 }
 
+// cellFailoverProduce: a client produces records one at a time with acks=all while
+// the harness kills the leader of the partition it is writing to. The client must
+// carry on by itself; afterwards every record it reported as acknowledged must be
+// in the log, and none more than once unless the client's own application code
+// had to send it again.
+func cellFailoverProduce(ctx context.Context, c *cluster, cl client, clientID, runID string) error {
+	topic := fmt.Sprintf("rl-%s-failover-%s", clientID, runID)
+	if err := c.createTopic(ctx, topic, 1); err != nil {
+		return fmt.Errorf("harness could not create the topic: %w", err)
+	}
+	leader, err := c.leader(ctx, topic)
+	if err != nil {
+		return err
+	}
+	victim := c.node(leader)
+	if victim == nil {
+		return fmt.Errorf("the cluster reports leader %d, which is not one of its nodes", leader)
+	}
+	type outcome struct {
+		res driverResult
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		res, err := cl.run(ctx, "failover-produce", cellArgs{Bootstrap: c.bootstrap(), Topic: topic, Count: failoverCount, PaceMs: failoverPaceMs, Acks: -1, Idempotent: true})
+		done <- outcome{res, err}
+	}()
+	// Watch the log and kill the leader while the client is in mid-stream. A fixed
+	// delay would not do: a client that takes long to start would meet a cluster
+	// whose leader was already gone, and the test would pass without a failover.
+	watch, err := c.client()
+	if err != nil {
+		return err
+	}
+	adm := kadm.NewClient(watch)
+	var out outcome
+	killed, atKill, finished := false, int64(0), false
+	deadline := time.Now().Add(60 * time.Second)
+	for !killed && !finished && time.Now().Before(deadline) {
+		select {
+		case out = <-done:
+			finished = true
+		case <-time.After(100 * time.Millisecond):
+			if n := c.progress(ctx, adm, topic); n >= failoverKillAfter {
+				atKill = n
+				victim.kill()
+				killed = true
+			}
+		}
+	}
+	watch.Close()
+	if !finished {
+		out = <-done
+	}
+	// Whatever happened, the cluster is made whole again for the next cell.
+	if killed {
+		if rerr := c.restart(ctx, victim); rerr != nil {
+			return fmt.Errorf("restarting node %d: %w", victim.id, rerr)
+		}
+	}
+	if out.err != nil {
+		return out.err
+	}
+	if !killed {
+		return fmt.Errorf("the leader was never killed: the client finished, or wrote nothing for a minute; the test did not test anything")
+	}
+	acked := out.res.AckedIDs
+	if len(acked) == 0 {
+		return fmt.Errorf("the client reported no acknowledged record")
+	}
+	// Kafka's VerifiableProducer never retries, so it cannot be asked to get every
+	// record through; the library clients can.
+	return checkFailover(ctx, c, topic, acked, out.res.Resent, clientID != "java-tools", int(atKill))
+}
+
+// checkFailover reads the topic back and judges it against what the client reported.
+func checkFailover(ctx context.Context, c *cluster, topic string, acked, resent []int, requireAll bool, atKill int) error {
+	rc, err := c.client(kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: {0: kgo.NewOffset().AtStart()}}))
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	end, err := endOffset(ctx, c, topic, 0)
+	if err != nil {
+		return fmt.Errorf("independent read: %w", err)
+	}
+	var keys []string
+	deadline := time.Now().Add(60 * time.Second)
+	for int64(len(keys)) < end && time.Now().Before(deadline) {
+		pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		fs := rc.PollFetches(pctx)
+		cancel()
+		fs.EachRecord(func(r *kgo.Record) {
+			if r.Offset != int64(len(keys)) {
+				keys = append(keys, fmt.Sprintf("<offset %d after %d records>", r.Offset, len(keys)))
+				return
+			}
+			key := string(r.Key)
+			if i, ok := verifiableIndex(refRecord{Value: string(r.Value)}); ok && r.Key == nil {
+				key = recordKey(i) // Kafka's VerifiableProducer writes no key; its value carries the number
+			}
+			keys = append(keys, key)
+		})
+	}
+	if int64(len(keys)) != end {
+		return fmt.Errorf("independent read: got %d of %d records", len(keys), end)
+	}
+	return judgeFailover(keys, acked, resent, requireAll, atKill)
+}
+
+// judgeFailover is the cell's checker, kept apart so that it can be shown to fail
+// (checkers_test.go).
+func judgeFailover(keys []string, acked, resent []int, requireAll bool, atKill int) error {
+	if atKill < failoverKillAfter || atKill >= failoverCount*8/10 {
+		return fmt.Errorf("the leader was killed with %d of %d records in the log: not while the client was in mid-stream, so no failover was tested", atKill, failoverCount)
+	}
+	count := map[string]int{}
+	for _, k := range keys {
+		if strings.HasPrefix(k, "<offset") {
+			return fmt.Errorf("the log has a gap or repeats an offset: %s", k)
+		}
+		count[k]++
+	}
+	again := map[int]bool{}
+	for _, i := range resent {
+		again[i] = true
+	}
+	sort.Ints(acked)
+	for _, i := range acked {
+		switch n := count[recordKey(i)]; {
+		case n == 0:
+			return fmt.Errorf("record %d was acknowledged (acks=all) and is not in the log after the failover", i)
+		case n > 1 && !again[i]:
+			return fmt.Errorf("record %d is in the log %d times although the client never sent it again itself", i, n)
+		}
+	}
+	if requireAll && len(acked) != failoverCount {
+		return fmt.Errorf("the client got %d of %d records acknowledged: it did not carry on after the failover", len(acked), failoverCount)
+	}
+	if last := acked[len(acked)-1]; last < failoverCount*8/10 {
+		return fmt.Errorf("nothing after record %d was acknowledged: the client did not recover from the failover", last)
+	}
+	return nil
+}
+
+func endOffset(ctx context.Context, c *cluster, topic string, partition int32) (int64, error) {
+	cl, err := c.client()
+	if err != nil {
+		return 0, err
+	}
+	defer cl.Close()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		offs, err := kadm.NewClient(cl).ListEndOffsets(tctx, topic)
+		cancel()
+		if err == nil {
+			if o, ok := offs.Lookup(topic, partition); ok && o.Err == nil {
+				return o.Offset, nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return 0, fmt.Errorf("end offset of %s: %v", topic, err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
