@@ -491,3 +491,100 @@ func endOffset(ctx context.Context, c *cluster, topic string, partition int32) (
 	}
 }
 
+// clusterLeg runs what needs three nodes: the failover cells of the matrix, or the
+// chaos test. It returns the process exit code.
+func clusterLeg(ctx context.Context, target, data, runDir, bin, repo string, def *matrixDef, rep *report, reportPath, runID, clientsFlag string,
+	chaosKills, chaosPartitions int, keep bool, want func(list, id string) bool) int {
+	var c *cluster
+	var err error
+	if target == "kafka" {
+		c, err = startKafkaCluster(ctx, data, runDir)
+	} else {
+		// RINGLOG_CHAOS_SPREAD=1 puts the nodes on separate loopback addresses
+		// without any partition, which is how that part of the partition variant is
+		// checked on machines that have no iptables.
+		c, err = startRinglogCluster(ctx, bin, runDir, chaosPartitions > 0 || os.Getenv("RINGLOG_CHAOS_SPREAD") == "1")
+	}
+	cleanup := func() {
+		if c != nil {
+			c.stop()
+		}
+		if !keep {
+			for i := 0; i < 20 && os.RemoveAll(runDir) != nil; i++ {
+				time.Sleep(250 * time.Millisecond)
+			}
+		}
+	}
+	if err != nil {
+		// The run directory holds the nodes' logs: keep it (CI uploads its logs when
+		// the job fails). The error itself already carries their last lines.
+		fmt.Fprintln(os.Stderr, "rl-matrix:", err)
+		fmt.Fprintln(os.Stderr, "rl-matrix: run directory kept:", runDir)
+		return 2
+	}
+	leg := rep.Legs[target]
+	if leg == nil {
+		leg = &legReport{Cells: map[string]cellResult{}, Meta: meta(repo, target)}
+		rep.Legs[target] = leg
+	}
+	if leg.Extras == nil {
+		leg.Extras = map[string]any{}
+	}
+	ran, failed := 0, 0
+	if chaosKills > 0 || chaosPartitions > 0 {
+		res := chaosTest(ctx, c, chaosKills, chaosPartitions, runID)
+		res["meta"] = meta(repo, target)
+		name := "chaos"
+		if chaosPartitions > 0 {
+			name = "chaos-partitions" // kept apart: it only runs on Linux, in CI
+		}
+		leg.Extras[name] = res
+		detail := res["detail"]
+		if detail == nil {
+			detail = fmt.Sprintf("%v kills, %v partitions, %v records acknowledged, %v lost, %v duplicates, %v unknown outcomes", res["kills"], res["partitions"],
+				res["records_acknowledged"], res["acknowledged_records_lost"], res["duplicates"], res["sends_with_unknown_outcome"])
+		}
+		fmt.Printf("%-9s %-24s %-22s %v  %v\n", target, "(chaos)", "hard kills", res["status"], detail)
+		if res["status"] != "pass" {
+			failed++
+		}
+	} else {
+		leg.Extras["cluster-run"] = meta(repo, target)
+		clients := buildClients(repo, data)
+		for _, cdef := range def.Clients {
+			if !want(clientsFlag, cdef.ID) || ctx.Err() != nil {
+				continue
+			}
+			start := time.Now()
+			err := cellFailoverProduce(ctx, c, clients[cdef.ID], cdef.ID, runID)
+			res := cellResult{Status: "pass", Seconds: float64(time.Since(start).Milliseconds()) / 1000}
+			if err != nil {
+				res.Status, res.Detail = "fail", err.Error()
+				failed++
+			}
+			ran++
+			leg.Cells[cdef.ID+"/failover-produce"] = res
+			fmt.Printf("%-9s %-24s %-22s %-4s %5.1fs  %s\n", target, cdef.ID, "failover-produce", res.Status, res.Seconds, res.Detail)
+		}
+	}
+	cleanup()
+	summarize(def, rep)
+	if reportPath != "none" {
+		saveReport(reportPath, rep)
+	}
+	if chaosKills > 0 || chaosPartitions > 0 {
+		// The chaos test is one check, not matrix cells; say so instead of "0 cells".
+		fmt.Printf("%s chaos test: %d failed\n", target, failed)
+	} else {
+		fmt.Printf("%s cluster leg: ran %d cells, %d failed\n", target, ran, failed)
+		if ran == 0 {
+			// A cluster leg that ran nothing must not look like a pass.
+			fmt.Fprintln(os.Stderr, "rl-matrix: the cluster leg ran no cell (does -clients name a client of the matrix?)")
+			return 1
+		}
+	}
+	if failed > 0 {
+		return 1
+	}
+	return 0
+}
