@@ -311,3 +311,114 @@ func benchTool(ctx context.Context, data, class string, args ...string) (string,
 	return stripLog4jNoise(out.String()), err
 }
 
+// benchOne runs one contender once: start, measure, stop.
+func benchOne(ctx context.Context, data string, c *benchContender, dir string, records int, s *benchSession) error {
+	m := s.Metrics
+	note := func(name, out string) {
+		if s.ToolOutputTail == nil {
+			s.ToolOutputTail = map[string]string{}
+		}
+		s.ToolOutputTail[name] = tail(strings.TrimSpace(out), 400)
+	}
+	began := time.Now()
+	pr, lf, err := c.start(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		pr.kill()
+		lf.Close()
+	}()
+	for !brokerReady(c.addr) {
+		if time.Since(began) > 2*time.Minute {
+			return fmt.Errorf("the broker did not become ready in two minutes")
+		}
+		select {
+		case <-pr.done:
+			return fmt.Errorf("the broker process exited during start-up: %v%s", pr.err, startupDiag(pr))
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
+	m["startup_ms"] = float64(time.Since(began).Microseconds()) / 1000
+	time.Sleep(3 * time.Second)
+	m["idle_rss_mib"], _ = rss(pr.cmd.Process.Pid)
+
+	cl, err := kgo.NewClient(kgo.SeedBrokers(c.addr), kgo.ClientID("rl-bench"))
+	if err != nil {
+		return err
+	}
+	adm := kadm.NewClient(cl)
+	for _, topic := range []string{"bench-acks1", "bench-acksall", "bench-e2e"} {
+		tctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		resp, err := adm.CreateTopic(tctx, 1, 1, nil, topic)
+		cancel()
+		if err != nil || resp.Err != nil {
+			cl.Close()
+			return fmt.Errorf("create %s: %v %v", topic, err, resp.Err)
+		}
+	}
+	cl.Close()
+
+	n := strconv.Itoa(records)
+	for _, p := range []struct{ topic, acks, prefix string }{{"bench-acks1", "1", "produce_acks1_"}, {"bench-acksall", "all", "produce_acksall_"}} {
+		cpuBefore := cpuSeconds(pr.cmd.Process.Pid)
+		out, err := benchTool(ctx, data, "org.apache.kafka.tools.ProducerPerformance", "--bootstrap-server", c.addr, "--topic", p.topic,
+			"--num-records", n, "--record-size", strconv.Itoa(benchRecordSize), "--throughput", "-1", "--command-property", "acks="+p.acks)
+		note(p.prefix+"tool", out)
+		g := producerLine.FindAllStringSubmatch(out, -1)
+		if err != nil || len(g) == 0 {
+			return fmt.Errorf("kafka-producer-perf-test (acks=%s): %v: %s", p.acks, err, tail(out, 300))
+		}
+		last := g[len(g)-1]
+		if last[1] != n {
+			return fmt.Errorf("kafka-producer-perf-test (acks=%s) sent %s of %s records", p.acks, last[1], n)
+		}
+		for i, name := range []string{"records_per_sec", "mb_per_sec", "latency_avg_ms", "latency_max_ms", "latency_p50_ms", "latency_p95_ms", "latency_p99_ms", "latency_p999_ms"} {
+			m[p.prefix+name], _ = strconv.ParseFloat(last[i+2], 64)
+		}
+		// What the broker itself spent on those records, whoever was the bottleneck.
+		m[p.prefix+"broker_cpu_s_per_million_records"] = (cpuSeconds(pr.cmd.Process.Pid) - cpuBefore) / float64(records) * 1e6
+	}
+	if benchProduceOnly {
+		m["loaded_rss_mib"], m["peak_rss_mib"] = rss(pr.cmd.Process.Pid)
+		return nil
+	}
+	out, err := benchTool(ctx, data, "org.apache.kafka.tools.ConsumerPerformance", "--bootstrap-server", c.addr, "--topic", "bench-acks1",
+		"--num-records", n, "--group", "bench-group", "--timeout", "120000", "--hide-header")
+	note("consume_tool", out)
+	var row []string
+	for _, line := range strings.Split(out, "\n") {
+		if f := strings.Split(strings.TrimSpace(line), ","); len(f) >= 6 {
+			row = f
+		}
+	}
+	if err != nil || row == nil {
+		return fmt.Errorf("kafka-consumer-perf-test: %v: %s", err, tail(out, 300))
+	}
+	got, _ := strconv.ParseFloat(strings.TrimSpace(row[4]), 64)
+	if int(got) < records {
+		return fmt.Errorf("kafka-consumer-perf-test consumed %v of %d records", got, records)
+	}
+	m["consume_mb_per_sec"], _ = strconv.ParseFloat(strings.TrimSpace(row[3]), 64)
+	m["consume_records_per_sec"], _ = strconv.ParseFloat(strings.TrimSpace(row[5]), 64)
+
+	out, err = benchTool(ctx, data, "org.apache.kafka.tools.EndToEndLatency", "--bootstrap-server", c.addr, "--topic", "bench-e2e",
+		"--num-records", "5000", "--producer-acks", "1", "--record-size", strconv.Itoa(benchRecordSize))
+	note("e2e_tool", out)
+	avg, pct := e2eAvg.FindStringSubmatch(out), e2ePct.FindStringSubmatch(out)
+	if err != nil || avg == nil || pct == nil {
+		return fmt.Errorf("kafka-e2e-latency: %v: %s", err, tail(out, 300))
+	}
+	m["e2e_latency_avg_ms"], _ = strconv.ParseFloat(avg[1], 64)
+	for i, name := range []string{"e2e_latency_p50_ms", "e2e_latency_p99_ms", "e2e_latency_p999_ms"} {
+		m[name], _ = strconv.ParseFloat(pct[i+1], 64)
+	}
+	m["loaded_rss_mib"], m["peak_rss_mib"] = rss(pr.cmd.Process.Pid)
+	select {
+	case <-pr.done:
+		return fmt.Errorf("the broker process exited during the run")
+	default:
+	}
+	return nil
+}
+
