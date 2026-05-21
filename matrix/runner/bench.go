@@ -74,3 +74,240 @@ type benchStat struct {
 	Max    float64   `json:"max"`
 }
 
+func benchContenders(data, bin, beforeBin string) []*benchContender {
+	home := kafkaHome(data)
+	kafka := &benchContender{Key: "kafka", Name: "Apache Kafka 4.4.0",
+		Note: "single combined KRaft node, -Xms256m -Xmx512m, default flush settings (no fsync per batch), 1 GiB segments",
+		addr: fmt.Sprintf("127.0.0.1:%d", benchKafkaPort)}
+	kafka.start = func(ctx context.Context, dir string) (*proc, *os.File, error) {
+		logDir := filepath.Join(dir, "kafka-logs")
+		os.MkdirAll(logDir, 0o755)
+		props := fmt.Sprintf(`process.roles=broker,controller
+node.id=1
+controller.quorum.bootstrap.servers=127.0.0.1:%[1]d
+listeners=PLAINTEXT://127.0.0.1:%[2]d,CONTROLLER://127.0.0.1:%[1]d
+advertised.listeners=PLAINTEXT://127.0.0.1:%[2]d
+inter.broker.listener.name=PLAINTEXT
+controller.listener.names=CONTROLLER
+listener.security.protocol.map=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+log.dirs=%[3]s
+num.partitions=1
+auto.create.topics.enable=false
+offsets.topic.replication.factor=1
+offsets.topic.num.partitions=4
+transaction.state.log.replication.factor=1
+transaction.state.log.min.isr=1
+share.coordinator.state.topic.replication.factor=1
+share.coordinator.state.topic.min.isr=1
+group.initial.rebalance.delay.ms=0
+log.retention.ms=-1
+log.retention.bytes=-1
+log.segment.bytes=1073741824
+`, benchKafkaCtrlPort, benchKafkaPort, filepath.ToSlash(filepath.Join(dir, "kafka-data")))
+		propsPath := filepath.Join(dir, "server.properties")
+		if err := os.WriteFile(propsPath, []byte(props), 0o644); err != nil {
+			return nil, nil, err
+		}
+		var id [16]byte
+		rand.Read(id[:])
+		format := javaCmd(ctx, data, "256m", "kafka.tools.StorageTool", "format", "--standalone", "-t", base64.RawURLEncoding.EncodeToString(id[:]), "-c", propsPath)
+		if out, err := format.CombinedOutput(); err != nil {
+			return nil, nil, fmt.Errorf("kafka-storage format: %v\n%s", err, out)
+		}
+		// Formatting is setup, not start-up: the clock for "time to ready" starts
+		// when the broker process is launched, for both contenders.
+		cmd := exec.Command(javaExe(), "-Xms256m", "-Xmx512m", "-server", "-XX:+UseG1GC",
+			"-XX:MaxGCPauseMillis=20", "-XX:InitiatingHeapOccupancyPercent=35",
+			"-XX:+ExplicitGCInvokesConcurrent", "-XX:MaxInlineLevel=15", "-Djava.awt.headless=true",
+			"-Dkafka.logs.dir="+logDir,
+			"-Dlog4j2.configurationFile="+fileURL(filepath.Join(home, "config", "log4j2.yaml")),
+			"-cp", filepath.Join(home, "libs", "*"), "kafka.Kafka", propsPath)
+		return benchLaunch(cmd, filepath.Join(dir, "broker.log"))
+	}
+	hw := func(bin, key, name, fsync, note string) *benchContender {
+		c := &benchContender{Key: key, Name: name, Note: note, addr: fmt.Sprintf("127.0.0.1:%d", benchRinglogPort)}
+		c.start = func(ctx context.Context, dir string) (*proc, *os.File, error) {
+			cmd := exec.Command(bin, "start", "--listen", c.addr, "--data", filepath.Join(dir, "ringlog-data"),
+				"--fsync", fsync, "--segment-bytes", "1073741824", "--offsets-partitions", "4", "--group-initial-rebalance-delay-ms", "0")
+			return benchLaunch(cmd, filepath.Join(dir, "broker.log"))
+		}
+		return c
+	}
+	out := []*benchContender{kafka,
+		hw(bin, "ringlog", "Ringlog, --fsync never", "never", "like for like with Kafka's default: nothing is synced per batch, 1 GiB segments"),
+		hw(bin, "ringlog_fsync", "Ringlog, --fsync always", "always", "every acknowledgement waits for an fsync (group commit); not comparable with Kafka's default, reported separately"),
+	}
+	if beforeBin != "" {
+		// For measuring one optimisation: the same two configurations of an older
+		// build, interleaved with the current one.
+		out = append(out,
+			hw(beforeBin, "before", "Ringlog before the change, --fsync never", "never", "the build named by -bench-before"),
+			hw(beforeBin, "before_fsync", "Ringlog before the change, --fsync always", "always", "the build named by -bench-before"))
+	}
+	return out
+}
+
+func benchLaunch(cmd *exec.Cmd, logPath string) (*proc, *os.File, error) {
+	lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, nil, err
+	}
+	cmd.Stdout, cmd.Stderr = lf, lf
+	pr, err := startProc(cmd)
+	if err != nil {
+		lf.Close()
+		return nil, nil, err
+	}
+	pr.logs = []string{logPath}
+	return pr, lf, nil
+}
+
+// brokerReady reports whether the broker answers a Metadata request (version 6,
+// every topic) with at least one broker in it: the first moment a client could use it.
+func brokerReady(addr string) bool {
+	nc, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	defer nc.Close()
+	nc.SetDeadline(time.Now().Add(2 * time.Second))
+	req := []byte{0, 0, 0, 0, 0, 3, 0, 6, 0, 0, 0, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0}
+	binary.BigEndian.PutUint32(req, uint32(len(req)-4))
+	if _, err := nc.Write(req); err != nil {
+		return false
+	}
+	var size [4]byte
+	if _, err := io.ReadFull(nc, size[:]); err != nil {
+		return false
+	}
+	body := make([]byte, binary.BigEndian.Uint32(size[:]))
+	if _, err := io.ReadFull(nc, body); err != nil || len(body) < 12 {
+		return false
+	}
+	// correlation id, throttle time, then the broker array's length.
+	return int32(binary.BigEndian.Uint32(body[8:])) >= 1
+}
+
+// rss returns a process's resident memory and its peak, in MiB.
+func rss(pid int) (now, peak float64) {
+	if runtime.GOOS == "windows" {
+		out, err := exec.Command("wmic", "process", "where", "ProcessId="+strconv.Itoa(pid), "get", "PeakWorkingSetSize,WorkingSetSize").Output()
+		if err != nil {
+			return 0, 0
+		}
+		f := strings.Fields(string(out))
+		if len(f) >= 4 {
+			p, _ := strconv.ParseFloat(f[2], 64) // PeakWorkingSetSize is in KiB
+			w, _ := strconv.ParseFloat(f[3], 64) // WorkingSetSize is in bytes
+			return w / (1 << 20), p / 1024
+		}
+		return 0, 0
+	}
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		return 0, 0
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 2 {
+			v, _ := strconv.ParseFloat(f[1], 64)
+			switch f[0] {
+			case "VmRSS:":
+				now = v / 1024
+			case "VmHWM:":
+				peak = v / 1024
+			}
+		}
+	}
+	return now, peak
+}
+
+// cpuSeconds returns the CPU time a process has used so far, user and kernel.
+func cpuSeconds(pid int) float64 {
+	if runtime.GOOS == "windows" {
+		out, err := exec.Command("wmic", "process", "where", "ProcessId="+strconv.Itoa(pid), "get", "KernelModeTime,UserModeTime").Output()
+		if err != nil {
+			return 0
+		}
+		f := strings.Fields(string(out))
+		if len(f) >= 4 {
+			k, _ := strconv.ParseFloat(f[2], 64) // both in units of 100 ns
+			u, _ := strconv.ParseFloat(f[3], 64)
+			return (k + u) / 1e7
+		}
+		return 0
+	}
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0
+	}
+	// Fields 14 and 15 (utime, stime) follow the command name, which is in brackets.
+	f := strings.Fields(string(raw)[strings.LastIndexByte(string(raw), ')')+1:])
+	if len(f) < 13 {
+		return 0
+	}
+	u, _ := strconv.ParseFloat(f[11], 64)
+	k, _ := strconv.ParseFloat(f[12], 64)
+	return (u + k) / 100 // USER_HZ is 100 on every Linux this runs on
+}
+
+// cpuLoad samples the machine's total CPU load for about the given number of
+// seconds and returns the average in per cent.
+func cpuLoad(seconds int) float64 {
+	if runtime.GOOS == "windows" {
+		sum, n := 0.0, 0
+		deadline := time.Now().Add(time.Duration(seconds) * time.Second)
+		for time.Now().Before(deadline) {
+			out, err := exec.Command("wmic", "cpu", "get", "loadpercentage").Output()
+			if err == nil {
+				if f := strings.Fields(string(out)); len(f) >= 2 {
+					if v, err := strconv.ParseFloat(f[1], 64); err == nil {
+						sum += v
+						n++
+					}
+				}
+			}
+			time.Sleep(time.Second)
+		}
+		if n == 0 {
+			return -1
+		}
+		return sum / float64(n)
+	}
+	read := func() (idle, total float64) {
+		raw, _ := os.ReadFile("/proc/stat")
+		f := strings.Fields(strings.SplitN(string(raw), "\n", 2)[0])
+		for i, x := range f[1:] {
+			v, _ := strconv.ParseFloat(x, 64)
+			total += v
+			if i == 3 || i == 4 {
+				idle += v
+			}
+		}
+		return idle, total
+	}
+	i0, t0 := read()
+	time.Sleep(time.Duration(seconds) * time.Second)
+	i1, t1 := read()
+	if t1 == t0 {
+		return -1
+	}
+	return 100 * (1 - (i1-i0)/(t1-t0))
+}
+
+var (
+	producerLine = regexp.MustCompile(`(\d+) records sent, ([\d.]+) records/sec \(([\d.]+) MB/sec\), ([\d.]+) ms avg latency, ([\d.]+) ms max latency, (\d+) ms 50th, (\d+) ms 95th, (\d+) ms 99th, (\d+) ms 99.9th`)
+	e2eAvg       = regexp.MustCompile(`Avg latency: ([\d.]+) ms`)
+	e2ePct       = regexp.MustCompile(`50th = (\d+), 99th = (\d+), 99.9th = (\d+)`)
+)
+
+func benchTool(ctx context.Context, data, class string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
+	cmd := javaCmd(ctx, data, "512m", class, args...)
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	err := cmd.Run()
+	return stripLog4jNoise(out.String()), err
+}
+
