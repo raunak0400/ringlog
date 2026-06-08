@@ -716,3 +716,75 @@ func (w *World) scheduleFault(kind int8) {
 	w.after(1+int64(w.rnd.IntN(int(2*mean))), &event{kind: evFault, fault: kind})
 }
 
+func (w *World) fault(e *event) {
+	if w.healing {
+		return
+	}
+	switch e.fault {
+	case faultCrash:
+		w.scheduleFault(faultCrash)
+		down := 0
+		for _, n := range w.nodes {
+			if !n.up {
+				down++
+			}
+		}
+		i := w.rnd.IntN(len(w.nodes))
+		if down >= w.prof.MaxDown || !w.nodes[i].up {
+			return
+		}
+		w.crash(i)
+		w.after(1+int64(w.rnd.IntN(int(w.prof.DownMaxMs))), &event{kind: evFault, fault: faultRestart, node: i})
+	case faultRestart:
+		if !w.nodes[e.node].up {
+			w.res.Stats.Restarts++
+			w.start(e.node)
+		}
+	case faultPartition:
+		w.scheduleFault(faultPartition)
+		w.res.Stats.Partitions++
+		// Cut a random set of nodes off from the rest, in one direction or both.
+		side := make([]bool, len(w.nodes))
+		for i := range side {
+			side[i] = w.rnd.IntN(2) == 0
+		}
+		oneWay := w.rnd.IntN(3) == 0
+		for a := range w.nodes {
+			for b := range w.nodes {
+				if side[a] != side[b] && (!oneWay || side[a]) {
+					w.blocked[a][b] = true
+				}
+			}
+		}
+		w.after(1+int64(w.rnd.IntN(int(w.prof.PartitionMaxMs))), &event{kind: evFault, fault: faultHeal})
+	case faultHeal:
+		for a := range w.blocked {
+			for b := range w.blocked[a] {
+				w.blocked[a][b] = false
+			}
+		}
+	case faultStall:
+		w.scheduleFault(faultStall)
+		n := w.nodes[w.rnd.IntN(len(w.nodes))]
+		if n.up && n.frozenUntil == 0 {
+			w.res.Stats.ClockStalls++
+			n.frozenAt = w.now
+			n.frozenUntil = w.now + (1+int64(w.rnd.IntN(int(w.prof.StallMaxMs))))*ms
+		}
+	case faultSlow:
+		w.scheduleFault(faultSlow)
+		n := w.nodes[w.rnd.IntN(len(w.nodes))]
+		if n.up {
+			w.res.Stats.SlowDisks++
+			n.busyUntil = max(n.busyUntil, w.now+(1+int64(w.rnd.IntN(int(w.prof.SlowMaxMs))))*ms)
+			w.push(&event{at: n.busyUntil, kind: evWake, node: int(n.id) - 1})
+		}
+	}
+}
+
+// crash kills node i: its memory is gone, and its disk keeps what was synced plus
+// an arbitrary part of what was not.
+func (w *World) crash(i int) {
+	n := w.nodes[i]
+	w.crashWith(i, func() { n.fs.Crash(w.rnd, w.prof.Torn) })
+}
