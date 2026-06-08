@@ -129,3 +129,451 @@ func (h eventHeap) Less(i, j int) bool {
 }
 func (h eventHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
 func (h *eventHeap) Push(x any)   { *h = append(*h, x.(*event)) }
+func (h *eventHeap) Pop() any {
+	old := *h
+	e := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return e
+}
+
+type simNode struct {
+	id        int32
+	fs        *storage.MemFS
+	core      *core.Node
+	up        bool
+	inc       int
+	tickAt    int64    // the tick currently scheduled; 0 if none
+	busyUntil int64    // a slow disk: nothing is handled before this time
+	inbox     []*event // what arrived meanwhile, in arrival order
+	// The node's own clock: world time minus skew, standing still at frozenAt until
+	// frozenUntil while a stall lasts.
+	skew, frozenAt, frozenUntil int64
+	// What the node has told its peers, for invariant 7.
+	acked   map[string]pos
+	sawTerm map[string]int32
+	seed    uint64
+}
+
+type pos struct {
+	offset int64
+	epoch  int32
+}
+
+// World is one simulated cluster in the middle of a run.
+type World struct {
+	prof     Profile
+	seed     uint64
+	plant    func(*core.Config)
+	rnd      *core.Rand
+	now      int64
+	queue    eventHeap
+	seq      uint64
+	nodes    []*simNode
+	clients  []client
+	nextConn core.ConnID
+	nextCorr int32
+	blocked  [][]bool // blocked[a][b]: messages from node a to node b are cut
+	draining bool     // a paused node's inbox is being handed to it
+	healing  bool     // the final phase: no new faults, no new client work
+	quiet    bool     // the network no longer loses or duplicates
+	topicOK  bool
+	res      Result
+	hash     interface {
+		Write([]byte) (int, error)
+		Sum64() uint64
+	}
+	leaders map[string]int32 // "group/term" -> the node that led it
+	hist    history
+	logs    []string // diagnostics of the nodes, kept only when Debug is set
+	Debug   bool
+	// What an interactive session reads (trace.go); recorded only when tracing is
+	// on, and never an input to the run: switching it on changes no hash.
+	tracing  bool
+	trace    []TraceEvent
+	flags    []Flag
+	ops      []Op
+	finished bool
+}
+
+// debugf records a line in the run's log when Debug is set (reproducing a seed).
+func (w *World) debugf(format string, args ...any) {
+	if w.Debug {
+		w.logs = append(w.logs, fmt.Sprintf("%8.3f    ", float64(w.now)/float64(ms)/1000)+fmt.Sprintf(format, args...))
+	}
+}
+
+// Logs returns what the nodes and clients logged (Debug only).
+func (w *World) Logs() []string { return w.logs }
+
+func (w *World) violate(format string, args ...any) {
+	w.violateAt(w.res.Stats.Events, format, args...)
+}
+
+// violateAt is violate for a violation whose evidence is an earlier event (an
+// acknowledgement the final log contradicts): an interactive session shows the
+// events leading up to that one.
+func (w *World) violateAt(event int, format string, args ...any) {
+	w.debugf("VIOLATION "+format, args...)
+	if w.tracing {
+		w.flag(event, fmt.Sprintf(format, args...))
+	}
+	if len(w.res.Violations) < 20 {
+		w.res.Violations = append(w.res.Violations, fmt.Sprintf(format, args...))
+	}
+}
+
+func (w *World) push(e *event) {
+	w.seq++
+	e.seq = w.seq
+	heap.Push(&w.queue, e)
+}
+
+func (w *World) after(delayMs int64, e *event) {
+	e.at = w.now + delayMs*ms
+	w.push(e)
+}
+
+func (w *World) time() core.Time {
+	return core.Time{Mono: w.now, Wall: 1_700_000_000_000 + w.now/ms}
+}
+
+// nodeTime is the time on a node's own clock.
+func (w *World) nodeTime(n *simNode) core.Time {
+	if n.frozenUntil != 0 && w.now >= n.frozenUntil {
+		n.skew += n.frozenUntil - n.frozenAt // the stall is over; the clock is behind for good
+		n.frozenUntil = 0
+	}
+	t := w.now
+	if n.frozenUntil != 0 {
+		t = n.frozenAt
+	}
+	t -= n.skew
+	return core.Time{Mono: t, Wall: 1_700_000_000_000 + t/ms}
+}
+
+// netDelay draws a message delay; with the fault phase over, delays are short.
+func (w *World) netDelay() int64 {
+	if w.quiet || w.prof.MaxDelayMs <= 1 {
+		return 1
+	}
+	return 1 + int64(w.rnd.IntN(int(w.prof.MaxDelayMs)))
+}
+
+func (w *World) lose() bool { return !w.quiet && w.rnd.IntN(100) < w.prof.DropPct }
+
+// Run executes one simulation and returns what the checker found. plant, if not
+// nil, edits every node's configuration (to switch on a planted bug).
+func Run(prof Profile, seed uint64, plant func(*core.Config)) Result {
+	w := NewWorld(prof, seed, plant)
+	w.RunToEnd()
+	return w.res
+}
+
+// NewWorld builds a cluster ready to run.
+func NewWorld(prof Profile, seed uint64, plant func(*core.Config)) *World {
+	w := &World{prof: prof, seed: seed, plant: plant, rnd: core.NewRand(seed ^ 0x5eed5eed5eed), hash: fnv.New64a(),
+		leaders: map[string]int32{}, nextConn: 1, nextCorr: 1}
+	w.res.Profile, w.res.Seed = prof.Name, seed
+	w.blocked = make([][]bool, prof.Nodes)
+	for i := 0; i < prof.Nodes; i++ {
+		w.blocked[i] = make([]bool, prof.Nodes)
+		n := &simNode{id: int32(i + 1), fs: storage.NewMemFS(), acked: map[string]pos{}, sawTerm: map[string]int32{},
+			seed: seed*1_000_003 + uint64(i)}
+		w.nodes = append(w.nodes, n)
+		w.start(i)
+	}
+	w.hist.init(prof.Partitions)
+	w.setupClients()
+	for _, kind := range []int8{faultCrash, faultPartition, faultSlow, faultStall} {
+		w.scheduleFault(kind)
+	}
+	w.after(250, &event{kind: evCheckpoint})
+	return w
+}
+
+func (w *World) config(i int) core.Config {
+	cfg := core.DefaultConfig()
+	n := w.nodes[i]
+	cfg.NodeID = n.id
+	cfg.Seed = n.seed
+	for j := 0; j < w.prof.Nodes; j++ {
+		cfg.Peers = append(cfg.Peers, core.Peer{ID: int32(j + 1), Host: fmt.Sprintf("node%d", j+1), Port: 9092})
+	}
+	cfg.ElectionTimeoutMs, cfg.HeartbeatMs = 150, 30
+	cfg.OffsetsPartitions = 2
+	cfg.GroupInitialRebalanceDelayMs = 0
+	cfg.Log.SegmentBytes = 4096 // small segments, so rolls and multi-segment truncations happen
+	cfg.Log.IndexIntervalBytes = 512
+	cfg.RetentionCheckMs = 400
+	cfg.MaxAppendBytes = 1500 // a few batches per replication message, so catching up takes several
+	if w.Debug {
+		cfg.Logf = func(format string, args ...any) {
+			w.logs = append(w.logs, fmt.Sprintf("%8.3f n%d ", float64(w.now)/float64(ms)/1000, n.id)+fmt.Sprintf(format, args...))
+		}
+	}
+	cfg.OnLeader = func(topicID [16]byte, partition int32, term int32) {
+		w.res.Stats.Elections++
+		key := fmt.Sprintf("%x/%d/%d", topicID, partition, term)
+		if other, taken := w.leaders[key]; taken && other != n.id {
+			w.violate("5: two leaders in one term: nodes %d and %d both led group %x/%d in term %d", other, n.id, topicID[:4], partition, term)
+		}
+		w.leaders[key] = n.id
+	}
+	if w.plant != nil {
+		w.plant(&cfg)
+	}
+	return cfg
+}
+
+// start boots node i on its disk (a first start or a restart after a crash).
+func (w *World) start(i int) {
+	n := w.nodes[i]
+	n.inc++
+	n.core = core.New(w.config(i), n.fs)
+	if err := n.core.Start(w.nodeTime(n)); err != nil {
+		w.violate("8: node %d cannot start on its own disk: %v", n.id, err)
+		n.core, n.up = nil, false
+		return
+	}
+	n.up, n.tickAt, n.busyUntil = true, 0, 0
+	// Invariant 7: the restarted node has not forgotten what it told its peers.
+	for _, g := range n.core.Groups() {
+		name := g.Name()
+		end, epoch := g.Log.LastPosition()
+		if a, ok := n.acked[name]; ok && (end < a.offset || (end == a.offset && epoch < a.epoch)) {
+			w.violate("7: node %d acknowledged position (%d, epoch %d) of %s and after a crash holds only (%d, epoch %d)",
+				n.id, a.offset, a.epoch, name, end, epoch)
+		}
+		if t, ok := n.sawTerm[name]; ok && g.Term < t {
+			w.violate("7: node %d sent messages in term %d of %s and after a crash is in term %d", n.id, t, name, g.Term)
+		}
+	}
+	w.flush(i)
+}
+
+// flush takes a node's outputs, turns them into future events and schedules its
+// next timer.
+func (w *World) flush(i int) {
+	n := w.nodes[i]
+	for _, o := range n.core.TakeOutputs() {
+		switch o.Kind {
+		case core.SendPeer:
+			w.sendPeer(i, o)
+		case core.Respond:
+			w.hash.Write(core.EncodeResponse(o))
+			w.respond(o)
+		case core.Close:
+			w.respondClosed(o.Conn)
+		}
+	}
+	if at, ok := n.core.NextDeadline(); ok && (n.tickAt == 0 || at < n.tickAt) {
+		// The deadline is on the node's clock; the event queue runs on the world's.
+		n.tickAt = at
+		remaining := max(at-w.nodeTime(n).Mono, 0)
+		w.push(&event{at: max(w.now, n.frozenUntil) + remaining, kind: evTick, node: i, inc: n.inc})
+	}
+	for _, f := range n.core.Failures {
+		w.violate("8: node %d: %s", n.id, f)
+	}
+	n.core.Failures = nil
+}
+
+func (w *World) sendPeer(from int, o core.Output) {
+	to := int(o.Peer) - 1
+	if to < 0 || to >= len(w.nodes) {
+		return
+	}
+	n := w.nodes[from]
+	data := core.EncodePeer(o.Body)
+	w.hash.Write(data)
+	w.res.Stats.PeerMessages++
+	// What the node has now told a peer is what a crash must not make it forget.
+	switch m := o.Body.(type) {
+	case *kmsg.PeerAppendResponse:
+		name := groupName(n.core, m.TopicId, m.Partition)
+		if m.Success {
+			n.acked[name] = pos{m.MatchOffset, m.MatchEpoch}
+		}
+		n.sawTerm[name] = max(n.sawTerm[name], m.Term)
+	case *kmsg.PeerVoteResponse:
+		if !m.PreVote {
+			name := groupName(n.core, m.TopicId, m.Partition)
+			n.sawTerm[name] = max(n.sawTerm[name], m.Term)
+		}
+	case *kmsg.PeerVoteRequest:
+		if !m.PreVote {
+			name := groupName(n.core, m.TopicId, m.Partition)
+			n.sawTerm[name] = max(n.sawTerm[name], m.Term)
+		}
+	case *kmsg.PeerAppendRequest:
+		name := groupName(n.core, m.TopicId, m.Partition)
+		n.sawTerm[name] = max(n.sawTerm[name], m.Term)
+	}
+	if w.blocked[from][to] {
+		w.res.Stats.Dropped++
+		return
+	}
+	if w.lose() {
+		w.res.Stats.Dropped++
+		return
+	}
+	copies := 1
+	if !w.quiet && w.rnd.IntN(100) < w.prof.DupPct {
+		copies = 2
+		w.res.Stats.Duplicated++
+	}
+	for c := 0; c < copies; c++ {
+		w.after(w.netDelay(), &event{kind: evPeer, node: to, from: n.id, data: data})
+	}
+}
+
+func groupName(n *core.Node, id [16]byte, partition int32) string {
+	if partition < 0 {
+		return "metadata"
+	}
+	for _, g := range n.Groups() {
+		if g.TopicID == id && g.Partition == partition {
+			return g.Name()
+		}
+	}
+	return fmt.Sprintf("%x-%d", id[:4], partition)
+}
+
+// deliver hands one event to a node, followed, as the seed decides, by other
+// events due for the same node at the same instant, and then ends the batch.
+func (w *World) deliver(i int, first core.Event) {
+	n := w.nodes[i]
+	now := w.nodeTime(n)
+	n.core.Handle(now, first)
+	// (Not while a paused node's inbox is being drained: what is in the queue arrived
+	// after everything in the inbox and must not be handled before it.)
+	for !w.draining && len(w.queue) > 0 && w.queue[0].at == w.now && w.queue[0].node == i && w.rnd.IntN(2) == 0 {
+		next := w.queue[0]
+		ev := w.nodeEvent(next)
+		if ev == nil {
+			break
+		}
+		heap.Pop(&w.queue)
+		w.note(next)
+		n.core.Handle(now, ev)
+	}
+	n.core.EndBatch(now)
+	w.flush(i)
+}
+
+// nodeEvent converts a queued event into the core's event, or nil if it is not
+// something a node handles (or the node is not in a state to handle it).
+func (w *World) nodeEvent(e *event) core.Event {
+	n := w.nodes[e.node]
+	switch e.kind {
+	case evPeer:
+		m, err := core.DecodePeer(e.data)
+		if err != nil {
+			w.violate("8: a peer message does not decode: %v", err)
+			return nil
+		}
+		return &core.PeerMessage{From: e.from, Msg: m}
+	case evRequest:
+		return e.req
+	case evConnClosed:
+		return core.ConnClosed{Conn: e.conn}
+	case evTick:
+		if e.inc != n.inc {
+			return nil
+		}
+		n.tickAt = 0
+		return core.Tick{}
+	}
+	return nil
+}
+
+// note mixes a delivered event into the run's hash.
+func (w *World) note(e *event) {
+	w.res.Stats.Events++
+	var b [24]byte
+	put := func(at int, v uint64) {
+		for i := 0; i < 8; i++ {
+			b[at+i] = byte(v >> (8 * i))
+		}
+	}
+	put(0, uint64(e.at))
+	put(8, uint64(e.kind)<<32|uint64(uint32(e.node)))
+	put(16, uint64(e.corr)<<32|uint64(uint32(e.client)))
+	w.hash.Write(b[:])
+	w.hash.Write(e.data)
+	if w.tracing {
+		w.traceEvent(e)
+	}
+}
+
+// step processes the next event. It returns false when the queue is empty.
+func (w *World) step() bool {
+	if len(w.queue) == 0 {
+		return false
+	}
+	e := heap.Pop(&w.queue).(*event)
+	w.now = e.at
+	w.note(e)
+	switch e.kind {
+	case evTick, evPeer, evRequest, evConnClosed:
+		n := w.nodes[e.node]
+		if !n.up {
+			return true // a crashed node hears nothing
+		}
+		if n.busyUntil > w.now || len(n.inbox) > 0 {
+			// A slow disk: the node gets to this later, and in the order things
+			// arrived. (An earlier version re-queued each event at the end of the
+			// pause; overlapping pauses could then hand a node two requests in the
+			// opposite order to their arrival, which no real process does, and the
+			// checker reported the consequences as violations.)
+			n.inbox = append(n.inbox, e)
+			return true
+		}
+		w.handle(e)
+	case evWake:
+		n := w.nodes[e.node]
+		if !n.up || n.busyUntil > w.now {
+			return true // crashed meanwhile, or the pause was extended and a later wake-up is queued
+		}
+		inbox := n.inbox
+		n.inbox = nil
+		w.draining = true
+		for _, q := range inbox {
+			if n.up {
+				w.handle(q)
+			}
+		}
+		w.draining = false
+	case evResponse:
+		w.clients[e.client].response(e.corr, e.body)
+	case evClient:
+		w.clients[e.client].timer(e.token)
+	case evFault:
+		w.fault(e)
+	case evCheckpoint:
+		w.checkPrefixes()
+		if !w.healing {
+			w.after(250, &event{kind: evCheckpoint})
+		}
+	}
+	return true
+}
+
+// handle gives one queued event to its node.
+func (w *World) handle(e *event) {
+	if ev := w.nodeEvent(e); ev != nil {
+		if e.kind == evRequest {
+			w.res.Stats.Requests++
+		}
+		w.deliver(e.node, ev)
+	}
+}
+
+// RunToEnd runs the fault phase, heals the cluster, waits for it to converge, reads
+// everything back and judges the run.
+func (w *World) RunToEnd() {
+	for w.now < w.prof.RunMs*ms && w.step() {
+	}
+	w.Finish()
+}
+
