@@ -577,3 +577,142 @@ func (w *World) RunToEnd() {
 	w.Finish()
 }
 
+// Finish ends the fault phase wherever it has got to: it heals the cluster, waits
+// for it to converge, reads everything back and judges the run. RunToEnd calls it
+// at the end of the profile's fault phase; an interactive session calls it when
+// its user asks for the verdict.
+func (w *World) Finish() {
+	if w.finished {
+		return
+	}
+	w.finished = true
+	// Heal: no more faults, every link restored, every node restarted, and the
+	// clients finish what they have in hand and start nothing new.
+	w.healing, w.quiet = true, true
+	for a := range w.blocked {
+		for b := range w.blocked[a] {
+			w.blocked[a][b] = false
+		}
+	}
+	for i, n := range w.nodes {
+		if !n.up {
+			w.res.Stats.Restarts++
+			w.start(i)
+		}
+		if n.busyUntil > w.now || len(n.inbox) > 0 {
+			n.busyUntil = w.now
+			w.push(&event{at: w.now, kind: evWake, node: i})
+		}
+		if n.frozenUntil != 0 {
+			n.frozenUntil = w.now // clocks run again (each stays behind by what it lost)
+		}
+	}
+	deadline := w.now + settleMaxMs*ms
+	for next := w.now; w.now < deadline; {
+		if !w.step() {
+			break
+		}
+		if w.now >= next {
+			next = w.now + 100*ms
+			if w.converged() {
+				w.res.Converged = true
+				break
+			}
+		}
+	}
+	if w.res.Converged {
+		w.finalReads()
+	} else {
+		w.violate("0: the cluster did not converge within %d s of virtual time after every fault was healed: %s", settleMaxMs/1000, w.whyNotConverged())
+	}
+	w.checkPrefixes()
+	w.judge()
+	for _, n := range w.nodes {
+		for _, p := range n.fs.Paths() {
+			data, _ := n.fs.Contents(p)
+			w.hash.Write([]byte(p))
+			w.hash.Write(data)
+		}
+	}
+	w.res.Hash = w.hash.Sum64()
+	w.res.Stats.VirtualMs = w.now / ms
+	for _, n := range w.nodes {
+		if n.core != nil {
+			w.res.Stats.Truncations += int(n.core.Stats.Truncations)
+		}
+	}
+	sort.Strings(w.res.Violations)
+}
+
+// converged reports whether every group has exactly one ready leader and every
+// replica holds the leader's whole log with the same high watermark.
+func (w *World) converged() bool { return w.whyNotConverged() == "" }
+
+func (w *World) whyNotConverged() string {
+	if !w.topicOK {
+		return "the admin client was never told that the data topic exists"
+	}
+	var ref []core.GroupInfo
+	for _, n := range w.nodes {
+		if !n.up {
+			return fmt.Sprintf("node %d is down", n.id)
+		}
+		groups := n.core.Groups()
+		if ref == nil {
+			ref = groups
+		}
+		if len(groups) != len(ref) {
+			return fmt.Sprintf("node %d has %d groups, node 1 has %d", n.id, len(groups), len(ref))
+		}
+	}
+	for gi := range ref {
+		leader := -1
+		for i, n := range w.nodes {
+			g := n.core.Groups()[gi]
+			if g.Role == "leader" && g.Ready {
+				if leader >= 0 {
+					return fmt.Sprintf("%s has two ready leaders", g.Name())
+				}
+				leader = i
+			}
+		}
+		if leader < 0 {
+			return fmt.Sprintf("%s has no ready leader", ref[gi].Name())
+		}
+		lg := w.nodes[leader].core.Groups()[gi]
+		for _, n := range w.nodes {
+			g := n.core.Groups()[gi]
+			if g.Log.End() != lg.Log.End() || g.HighWatermark != lg.Log.End() {
+				return fmt.Sprintf("%s: node %d is at end %d, high watermark %d; the leader's log ends at %d",
+					g.Name(), n.id, g.Log.End(), g.HighWatermark, lg.Log.End())
+			}
+		}
+	}
+	for _, c := range w.clients {
+		if !c.idle() {
+			return "a client is still waiting for an answer"
+		}
+	}
+	return ""
+}
+
+// ---------------------------------------------------------------- faults
+
+const (
+	faultCrash int8 = iota
+	faultRestart
+	faultPartition
+	faultHeal
+	faultSlow
+	faultStall
+)
+
+func (w *World) scheduleFault(kind int8) {
+	mean := map[int8]int64{faultCrash: w.prof.CrashMeanMs, faultPartition: w.prof.PartitionMeanMs, faultSlow: w.prof.SlowMeanMs,
+		faultStall: w.prof.StallMeanMs}[kind]
+	if mean <= 0 {
+		return
+	}
+	w.after(1+int64(w.rnd.IntN(int(2*mean))), &event{kind: evFault, fault: kind})
+}
+
