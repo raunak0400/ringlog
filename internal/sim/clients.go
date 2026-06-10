@@ -465,3 +465,146 @@ type committer struct {
 
 func (c *committer) begin(delayMs int64) { c.sleep(delayMs, c.step) }
 
+func (c *committer) step() {
+	w := c.w
+	switch {
+	case c.checked || (w.healing && !c.final):
+	case !w.topicOK:
+		c.checked = c.final
+		if !c.final {
+			c.sleep(40, c.step)
+		}
+	case c.coord < 0:
+		req := &kmsg.FindCoordinatorRequest{}
+		req.SetDefaults()
+		req.Key, req.KeyType = c.group, 0
+		c.send(w.randomNode(), keyFindCoordinator, 3, req, func(body kmsg.Message) {
+			if r, ok := body.(*kmsg.FindCoordinatorResponse); ok && r.ErrorCode == errNone && r.NodeId >= 1 {
+				c.coord = int(r.NodeId) - 1
+				c.step()
+				return
+			}
+			c.sleep(30, c.step)
+		})
+	case c.final || c.ops%3 == 2:
+		c.ops++
+		floor := c.maxAcked
+		req := &kmsg.OffsetFetchRequest{}
+		req.SetDefaults()
+		req.GroupId = c.group
+		req.Topics = []kmsg.OffsetFetchRequestTopic{{Name: dataTopic, PartitionIndexes: []int32{c.partition}}}
+		// Half of the reads go to whichever node the client last heard was the
+		// coordinator, the other half to any node at all, as a client with stale
+		// metadata would: a node that is not (or is no longer) the coordinator must
+		// say so and not answer from what it remembers.
+		target, stray := c.coord, false
+		if !c.final && w.rnd.IntN(2) == 0 {
+			target, stray = w.randomNode(), true
+		}
+		c.send(target, keyOffsetFetch, 7, req, func(body kmsg.Message) {
+			r, ok := body.(*kmsg.OffsetFetchResponse)
+			if !ok || r.ErrorCode != errNone || len(r.Topics) != 1 || len(r.Topics[0].Partitions) != 1 || r.Topics[0].Partitions[0].ErrorCode != errNone {
+				if !stray {
+					c.coord = -1
+				}
+				c.sleep(10+int64(w.rnd.IntN(30)), c.step)
+				return
+			}
+			w.res.Stats.OffsetFetches++
+			got := r.Topics[0].Partitions[0].CommittedOffset
+			if got < 0 {
+				got = 0 // nothing committed
+			}
+			w.debugf("%s: node %d answers a read with %d (floor %d)", c.group, c.node+1, got, floor)
+			switch {
+			case got < floor:
+				w.violate("4: group %s: the committed offset read back is %d, but %d was acknowledged before the read was sent", c.group, got, floor)
+			case got > c.maxSent:
+				w.violate("4: group %s: the committed offset read back is %d, but nothing above %d was ever sent", c.group, got, c.maxSent)
+			}
+			if c.final {
+				c.checked = true
+				return
+			}
+			c.sleep(1+int64(w.rnd.IntN(20)), c.step)
+		})
+	default:
+		c.ops++
+		c.maxSent++
+		value := c.maxSent
+		req := &kmsg.OffsetCommitRequest{}
+		req.SetDefaults()
+		req.GroupId, req.GenerationIdOrMemberEpoch, req.MemberId = c.group, -1, ""
+		req.Topics = []kmsg.OffsetCommitRequestTopic{{Name: dataTopic, Partitions: []kmsg.OffsetCommitRequestPartition{{
+			PartitionIndex: c.partition, CommittedOffset: value, CommittedLeaderEpoch: -1}}}}
+		w.debugf("%s: commit %d sent to node %d", c.group, value, c.coord+1)
+		c.send(c.coord, keyOffsetCommit, 8, req, func(body kmsg.Message) {
+			r, ok := body.(*kmsg.OffsetCommitResponse)
+			if !ok {
+				w.debugf("%s: commit %d got no answer", c.group, value)
+			} else if len(r.Topics) == 1 && len(r.Topics[0].Partitions) == 1 && r.Topics[0].Partitions[0].ErrorCode != errNone {
+				w.debugf("%s: commit %d refused with error %d", c.group, value, r.Topics[0].Partitions[0].ErrorCode)
+			}
+			if ok && len(r.Topics) == 1 && len(r.Topics[0].Partitions) == 1 && r.Topics[0].Partitions[0].ErrorCode == errNone {
+				w.res.Stats.CommitsAcked++
+				c.maxAcked = max(c.maxAcked, value)
+				w.debugf("%s: commit %d acknowledged by node %d", c.group, value, c.node+1)
+				c.sleep(1+int64(w.rnd.IntN(20)), c.step)
+				return
+			}
+			c.coord = -1
+			c.sleep(10+int64(w.rnd.IntN(30)), c.step)
+		})
+	}
+}
+
+// idle: a producer with a batch in hand is still working, even between attempts;
+// the run is not over until the batch has a definite answer.
+func (p *producer) idle() bool { return p.corr == 0 && p.batch == nil }
+
+// ---------------------------------------------------------------- hunter
+
+// hunter reads one committer's key over and over, from every node in turn,
+// whether or not that node is the coordinator. A node that is not must refuse; a
+// node that was the coordinator a moment ago and has not noticed its successor is
+// exactly the one that could answer with an offset older than one already
+// acknowledged, and the read barrier (docs/DESIGN.md 6.5) is what stops it.
+type hunter struct {
+	base
+	of   *committer
+	next int
+}
+
+func (h *hunter) begin(delayMs int64) { h.sleep(delayMs, h.step) }
+
+func (h *hunter) step() {
+	w := h.w
+	if w.healing {
+		return
+	}
+	if !w.topicOK || h.of.maxAcked == 0 {
+		h.sleep(40, h.step)
+		return
+	}
+	c := h.of
+	floor := c.maxAcked
+	req := &kmsg.OffsetFetchRequest{}
+	req.SetDefaults()
+	req.GroupId = c.group
+	req.Topics = []kmsg.OffsetFetchRequestTopic{{Name: dataTopic, PartitionIndexes: []int32{c.partition}}}
+	h.next = (h.next + 1) % len(w.nodes)
+	h.send(h.next, keyOffsetFetch, 7, req, func(body kmsg.Message) {
+		r, ok := body.(*kmsg.OffsetFetchResponse)
+		if ok && r.ErrorCode == errNone && len(r.Topics) == 1 && len(r.Topics[0].Partitions) == 1 && r.Topics[0].Partitions[0].ErrorCode == errNone {
+			w.res.Stats.OffsetFetches++
+			got := max(r.Topics[0].Partitions[0].CommittedOffset, 0)
+			switch {
+			case got < floor:
+				w.violate("4: group %s: node %d answered a read with committed offset %d, but %d was acknowledged before the read was sent", c.group, h.node+1, got, floor)
+			case got > c.maxSent:
+				w.violate("4: group %s: node %d answered a read with committed offset %d, but nothing above %d was ever sent", c.group, h.node+1, got, c.maxSent)
+			}
+		}
+		h.sleep(2+int64(w.rnd.IntN(8)), h.step)
+	})
+}
