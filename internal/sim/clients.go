@@ -401,3 +401,67 @@ func (f *fetcher) step() {
 	}
 }
 
+func (f *fetcher) fetched(body kmsg.Message) {
+	w := f.w
+	resp, ok := body.(*kmsg.FetchResponse)
+	if !ok || len(resp.Responses) != 1 || len(resp.Responses[0].Partitions) != 1 {
+		f.leader = -1
+		f.sleep(10+int64(w.rnd.IntN(30)), f.step)
+		return
+	}
+	pd := resp.Responses[0].Partitions[0]
+	switch pd.ErrorCode {
+	case errNone:
+		w.res.Stats.Fetches++
+		for rest := pd.Records; len(rest) > 0; {
+			h, err := record.ParseHeader(rest)
+			if err != nil || h.Size() > len(rest) {
+				w.violate("2: partition %d: a fetch at offset %d returned bytes that are not record batches", f.partition, f.pos)
+				break
+			}
+			batch := rest[:h.Size()]
+			rest = rest[h.Size():]
+			if h.LastOffset() < f.pos {
+				continue
+			}
+			if h.BaseOffset > f.pos {
+				w.violate("2: partition %d: a fetch at offset %d returned a batch starting at %d: a gap", f.partition, f.pos, h.BaseOffset)
+			}
+			record.EachRecord(batch, func(r record.Record) bool {
+				w.hist.read(f.partition, h.BaseOffset+int64(r.OffsetDelta), string(r.Key), f.final, w)
+				return true
+			})
+			f.pos = h.NextOffset()
+		}
+		f.sleep(1+int64(w.rnd.IntN(10)), f.step)
+	case errOffsetOutOfRange:
+		// Everything this reader has consumed was committed, so every later leader's
+		// log reaches at least this far.
+		w.violate("1: partition %d: a reader at offset %d was told the offset is out of range: committed records are gone", f.partition, f.pos)
+		f.done = true
+	default:
+		f.leader = -1
+		f.sleep(10+int64(w.rnd.IntN(30)), f.step)
+	}
+}
+
+// ---------------------------------------------------------------- committer
+
+// committer commits ever larger offsets for one (group, topic, partition) key, as
+// a consumer with manual assignment does, and reads them back. The value read
+// must be at least the largest whose commit was acknowledged before the read was
+// sent, and never one that was not sent.
+type committer struct {
+	base
+	group     string
+	partition int32
+	coord     int
+	maxSent   int64
+	maxAcked  int64
+	ops       int
+	final     bool // the run is over: read the offset back once more
+	checked   bool
+}
+
+func (c *committer) begin(delayMs int64) { c.sleep(delayMs, c.step) }
+
