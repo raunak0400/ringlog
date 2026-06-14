@@ -261,3 +261,75 @@ func (w *World) leaderLog(partition int32) ([]logRecord, bool) {
 	return nil, false
 }
 
+// judge checks invariants 1 to 3 against the final logs.
+func (w *World) judge() {
+	if !w.res.Converged {
+		return // there is no final log to judge against; the run is reported as not converged
+	}
+	h := &w.hist
+	for p := int32(0); p < w.prof.Partitions; p++ {
+		log, ok := w.leaderLog(p)
+		if !ok {
+			continue
+		}
+		w.res.Stats.FinalRecords += len(log)
+		at := func(off int64) string {
+			if off < 0 || off >= int64(len(log)) {
+				return "nothing"
+			}
+			return "record " + log[off].id
+		}
+		type pidSeq struct {
+			pid int64
+			seq int32
+		}
+		seenSeq := map[pidSeq]int64{}
+		seenID := map[string]int64{}
+		for off, r := range log {
+			idempotent, known := h.sentIDs[r.id]
+			if !known {
+				w.violate("2: partition %d offset %d holds record %s, which no producer sent", p, off, r.id)
+				continue
+			}
+			if got := h.final[p][int64(off)]; got != r.id {
+				w.violate("2: partition %d offset %d: the leader's disk holds record %s, the read through the client API returned %q", p, off, r.id, got)
+			}
+			if r.pid >= 0 {
+				k := pidSeq{r.pid, r.seq}
+				if first, dup := seenSeq[k]; dup {
+					w.violate("3: partition %d: producer id %d sequence %d is in the log twice, at offsets %d and %d", p, r.pid, r.seq, first, off)
+				}
+				seenSeq[k] = int64(off)
+			}
+			if first, dup := seenID[r.id]; dup && idempotent {
+				w.violate("3: partition %d: record %s of an idempotent producer is in the log twice, at offsets %d and %d", p, r.id, first, off)
+			}
+			seenID[r.id] = int64(off)
+		}
+		for i := range h.acks {
+			a := &h.acks[i]
+			if a.partition != p || !a.all {
+				continue
+			}
+			for j, id := range a.ids {
+				off := a.base + int64(j)
+				if off >= int64(len(log)) || log[off].id != id {
+					w.violateAt(a.event, "1: partition %d: record %s was acknowledged (acks=all) at offset %d; the final log has %s there", p, id, off, at(off))
+					break
+				}
+			}
+			for k := range h.acks {
+				b := &h.acks[k]
+				if b.partition == p && b.all && a.acked < b.sent && a.base >= b.base {
+					w.violateAt(b.event, "2: partition %d: a batch acknowledged at offset %d before another was sent, which then got the lower offset %d", p, a.base, b.base)
+					break
+				}
+			}
+		}
+		for off := int64(0); off < h.observedEnd[p]; off++ {
+			if id, seen := h.observed[p][off]; seen && (off >= int64(len(log)) || log[off].id != id) {
+				w.violate("1: partition %d: a consumer read record %s at offset %d during the run; the final log has %s there", p, id, off, at(off))
+			}
+		}
+	}
+}
