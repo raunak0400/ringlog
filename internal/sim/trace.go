@@ -339,3 +339,71 @@ func (w *World) Ops(since, limit int) []Op {
 	return w.ops[since:min(len(w.ops), since+max(limit, 0))]
 }
 
+// Flags returns every moment an invariant was found broken.
+func (w *World) Flags() []Flag { return w.flags }
+
+// NodeState is one node as the simulator sees it.
+type NodeState struct {
+	ID          int32        `json:"id"`
+	Up          bool         `json:"up"`
+	Incarnation int          `json:"incarnation"`
+	SlowUntilMs float64      `json:"slow_disk_until_ms,omitempty"`
+	Waiting     int          `json:"events_waiting_for_slow_disk,omitempty"`
+	ClockMs     float64      `json:"clock_ms"` // the node's own clock
+	StalledTill float64      `json:"clock_stalled_until_ms,omitempty"`
+	Groups      []GroupState `json:"groups,omitempty"`
+}
+
+// GroupState is one Raft group on one node.
+type GroupState struct {
+	Name          string `json:"name"`
+	Role          string `json:"role"`
+	Leader        int32  `json:"leader"`
+	Term          int32  `json:"term"`
+	Ready         bool   `json:"ready"`
+	LogStart      int64  `json:"log_start"`
+	LogEnd        int64  `json:"log_end"`
+	Synced        int64  `json:"synced_to"`
+	HighWatermark int64  `json:"high_watermark"`
+	Bytes         int64  `json:"bytes"`
+	Failed        bool   `json:"failed,omitempty"`
+}
+
+// Message is an event waiting in the queue: a message in flight or a timer.
+type Message struct {
+	AtMs   float64 `json:"t_ms"`
+	Kind   string  `json:"kind"`
+	Node   int32   `json:"to,omitempty"`
+	From   int32   `json:"from,omitempty"`
+	Client int     `json:"client,omitempty"`
+	Text   string  `json:"text"`
+}
+
+// State is a snapshot of the whole run.
+type State struct {
+	Profile      string       `json:"profile"`
+	NowMs        float64      `json:"now_ms"`
+	Events       int          `json:"events"`
+	Hash         string       `json:"hash"` // of everything delivered and produced so far
+	TopicCreated bool         `json:"topic_created"`
+	Finished     bool         `json:"finished"`
+	Nodes        []NodeState  `json:"nodes"`
+	CutLinks     [][2]int32   `json:"cut_links"` // [from, to]: messages from one to the other are lost
+	Network      NetworkState `json:"network"`
+	InFlight     int          `json:"messages_in_flight"`
+	Queued       int          `json:"events_queued"`
+	Messages     []Message    `json:"messages,omitempty"` // the first of them, in delivery order
+	ClientsBusy  int          `json:"clients_waiting"`
+	Ops          int          `json:"client_operations"`
+	Flags        int          `json:"invariant_flags"`
+	Stats        Stats        `json:"stats"`
+}
+
+// NetworkState is what the network does to messages.
+type NetworkState struct {
+	DropPct    int   `json:"drop_pct"`
+	DupPct     int   `json:"dup_pct"`
+	MaxDelayMs int64 `json:"max_delay_ms"`
+	Quiet      bool  `json:"quiet"` // the run is healing: nothing is lost or duplicated
+}
+
