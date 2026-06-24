@@ -149,3 +149,193 @@ func (w *World) opEnd(id int, body kmsg.Message) {
 	op.Outcome = describeResponse(body)
 }
 
+func describeResponse(body kmsg.Message) string {
+	refused := func(code int16) string { return "refused: " + errorName(code) }
+	switch r := body.(type) {
+	case nil:
+		return "no answer in time: outcome unknown"
+	case *kmsg.ProduceResponse:
+		for _, t := range r.Responses {
+			for _, p := range t.PartitionResponses {
+				if p.ErrorCode != errNone {
+					return refused(p.ErrorCode)
+				}
+				return fmt.Sprintf("acknowledged at offset %d", p.BaseOffset)
+			}
+		}
+	case *kmsg.FetchResponse:
+		for _, t := range r.Responses {
+			for _, p := range t.Partitions {
+				if p.ErrorCode != errNone {
+					return refused(p.ErrorCode)
+				}
+				return fmt.Sprintf("%d bytes, high watermark %d", len(p.Records), p.HighWatermark)
+			}
+		}
+	case *kmsg.OffsetCommitResponse:
+		for _, t := range r.Topics {
+			for _, p := range t.Partitions {
+				if p.ErrorCode != errNone {
+					return refused(p.ErrorCode)
+				}
+				return "committed"
+			}
+		}
+	case *kmsg.OffsetFetchResponse:
+		if r.ErrorCode != errNone {
+			return refused(r.ErrorCode)
+		}
+		for _, t := range r.Topics {
+			for _, p := range t.Partitions {
+				if p.ErrorCode != errNone {
+					return refused(p.ErrorCode)
+				}
+				return fmt.Sprintf("committed offset %d", p.CommittedOffset)
+			}
+		}
+	case *kmsg.MetadataResponse:
+		return fmt.Sprintf("controller %d, %d topics", r.ControllerId, len(r.Topics))
+	case *kmsg.FindCoordinatorResponse:
+		if r.ErrorCode != errNone {
+			return refused(r.ErrorCode)
+		}
+		return fmt.Sprintf("coordinator %d", r.NodeId)
+	case *kmsg.CreateTopicsResponse:
+		for _, t := range r.Topics {
+			if t.ErrorCode != errNone {
+				return refused(t.ErrorCode)
+			}
+			return "created"
+		}
+	case *kmsg.InitProducerIdResponse:
+		if r.ErrorCode != errNone {
+			return refused(r.ErrorCode)
+		}
+		return fmt.Sprintf("producer id %d", r.ProducerId)
+	}
+	return "answered"
+}
+
+// anyCore is a running node's core, for naming groups; nil if none is up.
+func (w *World) anyCore() *core.Node {
+	for _, n := range w.nodes {
+		if n.up && n.core != nil {
+			return n.core
+		}
+	}
+	return nil
+}
+
+func (w *World) groupLabel(id [16]byte, partition int32) string {
+	if partition < 0 {
+		return "metadata"
+	}
+	if c := w.anyCore(); c != nil {
+		return groupName(c, id, partition)
+	}
+	return fmt.Sprintf("%x-%d", id[:4], partition)
+}
+
+var faultNames = map[int8]string{faultCrash: "crash", faultRestart: "restart", faultPartition: "partition", faultHeal: "heal",
+	faultSlow: "slow disk", faultStall: "clock stall"}
+
+// describe says what an event is, without changing anything.
+func (w *World) describe(e *event) string {
+	switch e.kind {
+	case evTick:
+		if e.inc != w.nodes[e.node].inc {
+			return "timer of an earlier incarnation (ignored)"
+		}
+		return "timer"
+	case evPeer:
+		m, err := core.DecodePeer(e.data)
+		if err != nil {
+			return "peer message that does not decode"
+		}
+		switch r := m.(type) {
+		case *kmsg.PeerAppendRequest:
+			return fmt.Sprintf("AppendEntries %s term %d after (%d, epoch %d), %d bytes of batches",
+				w.groupLabel(r.TopicId, r.Partition), r.Term, r.PrevOffset, r.PrevEpoch, len(r.Batches))
+		case *kmsg.PeerAppendResponse:
+			return fmt.Sprintf("AppendEntries reply %s term %d success=%v match (%d, epoch %d)",
+				w.groupLabel(r.TopicId, r.Partition), r.Term, r.Success, r.MatchOffset, r.MatchEpoch)
+		case *kmsg.PeerVoteRequest:
+			kind := "RequestVote"
+			if r.PreVote {
+				kind = "PreVote"
+			}
+			return fmt.Sprintf("%s %s term %d last (%d, epoch %d)", kind, w.groupLabel(r.TopicId, r.Partition), r.Term, r.LastOffset, r.LastEpoch)
+		case *kmsg.PeerVoteResponse:
+			kind := "vote"
+			if r.PreVote {
+				kind = "pre-vote"
+			}
+			return fmt.Sprintf("%s reply %s term %d granted=%v", kind, w.groupLabel(r.TopicId, r.Partition), r.Term, r.Granted)
+		default:
+			return fmt.Sprintf("peer message %T", m)
+		}
+	case evRequest:
+		return fmt.Sprintf("%s request from client %d", apiNames[e.req.Key], e.client)
+	case evConnClosed:
+		return "client connection closed"
+	case evResponse:
+		return fmt.Sprintf("response reaches client %d", e.client)
+	case evClient:
+		return fmt.Sprintf("client %d timer", e.client)
+	case evFault:
+		return "scheduled fault: " + faultNames[e.fault]
+	case evCheckpoint:
+		return "checker compares replicas' committed prefixes"
+	case evWake:
+		return "slow disk catches up"
+	}
+	return "event"
+}
+
+var kindNames = [...]string{evTick: "tick", evPeer: "peer", evRequest: "request", evConnClosed: "conn-closed",
+	evResponse: "response", evClient: "client-timer", evFault: "fault", evCheckpoint: "checkpoint", evWake: "wake"}
+
+func (w *World) traceEvent(e *event) {
+	te := TraceEvent{Index: w.res.Stats.Events, AtMs: w.virtualMs(e.at), Kind: kindNames[e.kind], Text: w.describe(e)}
+	switch e.kind {
+	case evTick, evPeer, evRequest, evConnClosed, evWake:
+		te.Node = int32(e.node + 1)
+		if !w.nodes[e.node].up {
+			te.Text += " (node is down: lost)"
+		}
+	}
+	if e.kind == evPeer {
+		te.From = e.from
+	}
+	if e.kind == evRequest || e.kind == evResponse || e.kind == evClient {
+		te.Client = e.client
+	}
+	w.trace = append(w.trace, te)
+}
+
+// ---------------------------------------------------------------- reading a run
+
+// Events returns up to limit traced events with index above since.
+func (w *World) Events(since, limit int) []TraceEvent {
+	if since < 0 {
+		since = 0
+	}
+	// Index i is at position i-1: one entry per delivered event since Trace.
+	from := sort.Search(len(w.trace), func(i int) bool { return w.trace[i].Index > since })
+	to := min(len(w.trace), from+max(limit, 0))
+	return w.trace[from:to]
+}
+
+// EventsAround returns the traced events with index in (upTo-count, upTo].
+func (w *World) EventsAround(upTo, count int) []TraceEvent { return w.Events(upTo-count, count) }
+
+// Ops returns up to limit client operations with id above since. An operation's
+// outcome is filled in when it completes, so a reader re-reads pending ones.
+func (w *World) Ops(since, limit int) []Op {
+	since = max(since, 0)
+	if since >= len(w.ops) {
+		return nil
+	}
+	return w.ops[since:min(len(w.ops), since+max(limit, 0))]
+}
+
