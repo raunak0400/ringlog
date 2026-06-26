@@ -407,3 +407,136 @@ type NetworkState struct {
 	Quiet      bool  `json:"quiet"` // the run is healing: nothing is lost or duplicated
 }
 
+// Snapshot describes the run now; messages limits how many queued messages are listed.
+func (w *World) Snapshot(messages int) State {
+	s := State{Profile: w.prof.Name, NowMs: w.virtualMs(w.now), Events: w.res.Stats.Events, Hash: fmt.Sprintf("%016x", w.hash.Sum64()),
+		TopicCreated: w.topicOK, Finished: w.finished, Stats: w.res.Stats, Ops: len(w.ops), Flags: len(w.flags),
+		Network: NetworkState{DropPct: w.prof.DropPct, DupPct: w.prof.DupPct, MaxDelayMs: w.prof.MaxDelayMs, Quiet: w.quiet}}
+	if w.finished {
+		s.Hash = fmt.Sprintf("%016x", w.res.Hash)
+	}
+	for _, n := range w.nodes {
+		ns := NodeState{ID: n.id, Up: n.up, Incarnation: n.inc, Waiting: len(n.inbox)}
+		if n.busyUntil > w.now {
+			ns.SlowUntilMs = w.virtualMs(n.busyUntil)
+		}
+		if n.frozenUntil > w.now {
+			ns.StalledTill = w.virtualMs(n.frozenUntil)
+		}
+		// The node's clock, worked out without touching the node (nodeTime folds a
+		// finished stall into the skew, which is a write).
+		clock := w.now - n.skew
+		if n.frozenUntil != 0 {
+			if w.now < n.frozenUntil {
+				clock = n.frozenAt - n.skew
+			} else {
+				clock = w.now - n.skew - (n.frozenUntil - n.frozenAt)
+			}
+		}
+		ns.ClockMs = w.virtualMs(clock)
+		if n.up && n.core != nil {
+			for _, g := range n.core.Groups() {
+				ns.Groups = append(ns.Groups, GroupState{Name: g.Name(), Role: g.Role, Leader: g.Leader, Term: g.Term, Ready: g.Ready,
+					LogStart: g.Log.Start(), LogEnd: g.Log.End(), Synced: g.Log.Synced(), HighWatermark: g.HighWatermark,
+					Bytes: g.Log.Size(), Failed: g.Failed})
+			}
+		}
+		s.Nodes = append(s.Nodes, ns)
+	}
+	for a := range w.blocked {
+		for b := range w.blocked[a] {
+			if w.blocked[a][b] {
+				s.CutLinks = append(s.CutLinks, [2]int32{int32(a + 1), int32(b + 1)})
+			}
+		}
+	}
+	queue := append([]*event(nil), w.queue...)
+	sort.Slice(queue, func(i, j int) bool { return eventHeap(queue).Less(i, j) })
+	s.Queued = len(queue)
+	for _, e := range queue {
+		if e.kind != evPeer && e.kind != evRequest && e.kind != evResponse {
+			continue
+		}
+		s.InFlight++
+		if len(s.Messages) < messages {
+			m := Message{AtMs: w.virtualMs(e.at), Kind: kindNames[e.kind], Text: w.describe(e)}
+			if e.kind != evResponse {
+				m.Node = int32(e.node + 1)
+			} else {
+				m.Client = e.client
+			}
+			if e.kind == evPeer {
+				m.From = e.from
+			}
+			if e.kind == evRequest {
+				m.Client = e.client
+			}
+			s.Messages = append(s.Messages, m)
+		}
+	}
+	for _, c := range w.clients {
+		if corr, _ := c.awaiting(); corr != 0 {
+			s.ClientsBusy++
+		}
+	}
+	return s
+}
+
+// LogRecord is one record of a node's log.
+type LogRecord struct {
+	Offset int64  `json:"offset"`
+	Epoch  int32  `json:"epoch"`
+	Key    string `json:"key"`
+	Bytes  int    `json:"value_bytes"`
+}
+
+// LogOf lists up to limit records of a group's log on one node, from an offset.
+func (w *World) LogOf(node int, group string, from int64, limit int) ([]LogRecord, error) {
+	if node < 1 || node > len(w.nodes) {
+		return nil, fmt.Errorf("no node %d", node)
+	}
+	n := w.nodes[node-1]
+	if !n.up || n.core == nil {
+		return nil, fmt.Errorf("node %d is down", node)
+	}
+	for _, g := range n.core.Groups() {
+		if g.Name() != group {
+			continue
+		}
+		from = max(from, g.Log.Start())
+		data, err := readRange(g.Log, from, g.Log.End())
+		if err != nil {
+			return nil, err
+		}
+		var out []LogRecord
+		for rest := data; len(rest) > 0 && len(out) < limit; {
+			h, err := record.ParseHeader(rest)
+			if err != nil || h.Size() > len(rest) {
+				return out, fmt.Errorf("unreadable batch at offset %d", from)
+			}
+			batch := rest[:h.Size()]
+			rest = rest[h.Size():]
+			if h.RecordCount == 0 {
+				continue // an epoch marker
+			}
+			record.EachRecord(batch, func(r record.Record) bool {
+				off := h.BaseOffset + int64(r.OffsetDelta)
+				if off >= from && len(out) < limit {
+					out = append(out, LogRecord{Offset: off, Epoch: h.LeaderEpoch, Key: printable(r.Key), Bytes: len(r.Value)})
+				}
+				return len(out) < limit
+			})
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("node %d has no group %q", node, group)
+}
+
+func printable(b []byte) string {
+	for _, c := range b {
+		if c < 0x20 || c > 0x7e {
+			return fmt.Sprintf("0x%x", b)
+		}
+	}
+	return string(b)
+}
