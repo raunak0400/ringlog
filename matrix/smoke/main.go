@@ -231,3 +231,148 @@ func readAll(ctx context.Context) (map[int]int, int, error) {
 
 // ---------------------------------------------------------------- smoke
 
+func smoke(rep *report) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	if err := createTopic(ctx); err != nil {
+		return err
+	}
+	producer, err := newClient(kgo.RequiredAcks(kgo.AllISRAcks()), kgo.RecordDeliveryTimeout(60*time.Second))
+	if err != nil {
+		return err
+	}
+	defer producer.Close()
+	for i := 0; i < *records; i++ {
+		r := &kgo.Record{Topic: *topic, Partition: int32(i % *partitions), Key: []byte(key(i)), Value: []byte(fmt.Sprintf("smoke record %d", i))}
+		if err := producer.ProduceSync(ctx, r).FirstErr(); err != nil {
+			return fmt.Errorf("record %d was not acknowledged: %v", i, err)
+		}
+	}
+	rep.Facts["records_acknowledged"] = *records
+	logf("%d records acknowledged with acks=all", *records)
+
+	group := "g-" + *topic
+	consumer, err := newClient(kgo.ConsumerGroup(group), kgo.ConsumeTopics(*topic), kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
+	if err != nil {
+		return err
+	}
+	defer consumer.Close()
+	seen := map[int]int{}
+	got := 0
+	for got < *records && ctx.Err() == nil {
+		pctx, c2 := context.WithTimeout(ctx, 5*time.Second)
+		fs := consumer.PollFetches(pctx)
+		c2()
+		fs.EachRecord(func(r *kgo.Record) {
+			if n, ok := parseKey(r.Key); ok {
+				seen[n]++
+				got++
+			}
+		})
+	}
+	if err := consumer.CommitUncommittedOffsets(ctx); err != nil {
+		return fmt.Errorf("committing the group's offsets: %v", err)
+	}
+	missing, dup := 0, 0
+	for i := 0; i < *records; i++ {
+		if seen[i] == 0 {
+			missing++
+		}
+		if seen[i] > 1 {
+			dup++
+		}
+	}
+	rep.Facts["records_consumed_by_group"], rep.Facts["missing"], rep.Facts["duplicates"] = got, missing, dup
+	if missing > 0 || dup > 0 {
+		return fmt.Errorf("the group consumed %d records: %d missing, %d duplicated", got, missing, dup)
+	}
+	// The group's committed offsets as an admin client sees them.
+	adm := kadm.NewClient(consumer)
+	offs, err := adm.FetchOffsets(ctx, group)
+	if err != nil {
+		return fmt.Errorf("fetching the group's offsets: %v", err)
+	}
+	committed := int64(0)
+	offs.Each(func(o kadm.OffsetResponse) { committed += o.At })
+	rep.Facts["committed_offsets_sum"] = committed
+	if committed != int64(*records) {
+		return fmt.Errorf("the group's committed offsets add up to %d, want %d", committed, *records)
+	}
+	logf("the group consumed all %d records once and committed them", *records)
+	return nil
+}
+
+// ---------------------------------------------------------------- rolling
+
+type brokerState struct {
+	URL        string    `json:"url"`
+	StartTimes []float64 `json:"start_times_seen"`
+	Restarted  bool      `json:"restarted"`
+	Ready      bool      `json:"ready_at_end"`
+	DownPolls  int       `json:"polls_unreachable"`
+}
+
+// startTime reads ringlog_start_time_seconds from a broker's metrics.
+func startTime(ctx context.Context, url string) (float64, error) {
+	req, _ := http.NewRequestWithContext(ctx, "GET", url+"/metrics", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	for sc.Scan() {
+		if v, ok := strings.CutPrefix(sc.Text(), "ringlog_start_time_seconds "); ok {
+			return strconv.ParseFloat(v, 64)
+		}
+	}
+	return 0, fmt.Errorf("%s/metrics has no ringlog_start_time_seconds", url)
+}
+
+func ready(ctx context.Context, url string) bool {
+	ok, _ := readyWhy(ctx, url)
+	return ok
+}
+
+// readyWhy asks a broker's /readyz and returns its verdict with the reason it gave.
+func readyWhy(ctx context.Context, url string) (bool, string) {
+	req, _ := http.NewRequestWithContext(ctx, "GET", url+"/readyz", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false, "unreachable: " + err.Error()
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	json.NewDecoder(resp.Body).Decode(&body)
+	return resp.StatusCode == 200, body.Reason
+}
+
+// lookup resolves the host of an admin URL the way the brokers resolve each other:
+// through the cluster's DNS, with Go's resolver, which keeps no cache of its own.
+func lookup(ctx context.Context, admin string) []string {
+	u, err := url.Parse(admin)
+	if err != nil {
+		return []string{"bad url"}
+	}
+	lctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupHost(lctx, u.Hostname())
+	if err != nil {
+		return []string{"error: " + err.Error()}
+	}
+	sort.Strings(ips)
+	return ips
+}
+
+// timelineBroker is one broker in one TIMELINE line.
+type timelineBroker struct {
+	Host   string   `json:"host"`
+	Up     bool     `json:"metrics_ok"`
+	Ready  bool     `json:"ready"`
+	Reason string   `json:"reason"`
+	DNS    []string `json:"dns"`
+}
+
