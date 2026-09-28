@@ -1,0 +1,162 @@
+// Command rl-smoke is the real client behind the container jobs of gate G5: the
+// three-node compose smoke test and the Kubernetes rolling-restart test. It uses
+// franz-go, unmodified, and prints its verdict as one JSON line beginning with
+// "REPORT " (and, with -report, writes it to a file), exiting 1 if any check
+// failed. The same tool is run against three processes on the development
+// machine (scripts/rolling-local.sh), so its logic has run before CI runs it.
+//
+//	rl-smoke smoke   -bootstrap a:9092,b:9092,c:9092 [-records 300]
+//	    create a replicated topic, produce with acks=all (idempotent), consume
+//	    everything in a consumer group, and check every record arrived exactly once.
+//	rl-smoke rolling -bootstrap ... -admin http://a:9644,http://b:9644,...
+//	    produce with acks=all (idempotent) and consume in a group while watching
+//	    every broker's start time on its metrics endpoint; stop once every broker
+//	    has restarted and the cluster is ready again, then check that no
+//	    acknowledged record was lost or duplicated, with an independent read.
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+type report struct {
+	Mode    string         `json:"mode"`
+	Status  string         `json:"status"` // pass or fail
+	Detail  string         `json:"detail,omitempty"`
+	Started time.Time      `json:"started"`
+	Seconds float64        `json:"seconds"`
+	Facts   map[string]any `json:"facts"`
+}
+
+var (
+	bootstrap  = flag.String("bootstrap", "127.0.0.1:9092", "comma-separated broker addresses")
+	admins     = flag.String("admin", "", "comma-separated admin URLs of every broker (rolling)")
+	topic      = flag.String("topic", "", "topic to use (default: a fresh name)")
+	partitions = flag.Int("partitions", 3, "partitions of the topic")
+	records    = flag.Int("records", 300, "records to produce (smoke)")
+	maxRun     = flag.Duration("max-duration", 10*time.Minute, "give up on waiting for restarts after this long (rolling)")
+	minRun     = flag.Duration("min-duration", 20*time.Second, "produce for at least this long (rolling)")
+	settle     = flag.Duration("settle", 15*time.Second, "keep producing this long after the last restart (rolling)")
+	ratePerSec = flag.Int("rate", 200, "records per second (rolling)")
+	reportPath = flag.String("report", "", "also write the report to this file")
+	maxGap     = flag.Duration("max-gap", 0, "fail if no record is acknowledged for longer than this (rolling; 0 means no bound)")
+	timeline   = flag.Bool("timeline", true, "print a TIMELINE line every second while watching the brokers (rolling)")
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: rl-smoke smoke|rolling [flags]")
+		os.Exit(2)
+	}
+	mode := os.Args[1]
+	flag.CommandLine.Parse(os.Args[2:])
+	rep := &report{Mode: mode, Started: time.Now().UTC(), Facts: map[string]any{}}
+	if *topic == "" {
+		*topic = fmt.Sprintf("rl-%s-%d", mode, time.Now().Unix())
+	}
+	rep.Facts["topic"], rep.Facts["bootstrap"] = *topic, *bootstrap
+	var err error
+	switch mode {
+	case "smoke":
+		err = smoke(rep)
+	case "rolling":
+		err = rolling(rep)
+	default:
+		err = fmt.Errorf("unknown mode %q", mode)
+	}
+	rep.Seconds = time.Since(rep.Started).Seconds()
+	rep.Status = "pass"
+	if err != nil {
+		rep.Status, rep.Detail = "fail", err.Error()
+	}
+	out, _ := json.Marshal(rep)
+	fmt.Println("REPORT " + string(out))
+	if *reportPath != "" {
+		pretty, _ := json.MarshalIndent(rep, "", "  ")
+		if werr := os.WriteFile(*reportPath, append(pretty, '\n'), 0o644); werr != nil {
+			fmt.Fprintln(os.Stderr, "writing the report:", werr)
+		}
+	}
+	if err != nil {
+		os.Exit(1)
+	}
+}
+
+func logf(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "%s rl-smoke: %s\n", time.Now().UTC().Format("15:04:05.000"), fmt.Sprintf(format, args...))
+}
+
+func newClient(opts ...kgo.Opt) (*kgo.Client, error) {
+	base := []kgo.Opt{kgo.SeedBrokers(strings.Split(*bootstrap, ",")...), kgo.ClientID("rl-smoke")}
+	return kgo.NewClient(append(base, opts...)...)
+}
+
+// createTopic creates the topic, retrying while the cluster is still electing.
+func createTopic(ctx context.Context) error {
+	cl, err := newClient()
+	if err != nil {
+		return err
+	}
+	defer cl.Close()
+	adm := kadm.NewClient(cl)
+	var last error
+	for attempt := 0; attempt < 60; attempt++ {
+		r, err := adm.CreateTopic(ctx, int32(*partitions), -1, nil, *topic)
+		if err == nil && (r.Err == nil || strings.Contains(r.Err.Error(), "TOPIC_ALREADY_EXISTS")) {
+			// Wait until every partition has a leader that answers an offset lookup.
+			for wait := 0; wait < 60; wait++ {
+				ends, err := adm.ListEndOffsets(ctx, *topic)
+				ok := err == nil
+				if ok {
+					n := 0
+					ends.Each(func(o kadm.ListedOffset) {
+						if o.Err == nil {
+							n++
+						}
+					})
+					ok = n == *partitions
+				}
+				if ok {
+					return nil
+				}
+				time.Sleep(500 * time.Millisecond)
+			}
+			return fmt.Errorf("topic %s was created but its partitions never all answered", *topic)
+		}
+		last = err
+		if last == nil {
+			last = r.Err
+		}
+		logf("creating the topic: %v (retrying)", last)
+		time.Sleep(time.Second)
+	}
+	return fmt.Errorf("creating topic %s: %v", *topic, last)
+}
+
+func key(i int) string { return "k-" + strconv.Itoa(i) }
+
+func parseKey(k []byte) (int, bool) {
+	s, ok := strings.CutPrefix(string(k), "k-")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(s)
+	return n, err == nil
+}
+
