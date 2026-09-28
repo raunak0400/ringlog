@@ -160,3 +160,74 @@ func parseKey(k []byte) (int, bool) {
 	return n, err == nil
 }
 
+// readAll reads every partition of the topic from the start up to its end offset
+// at the time of asking, with a client of its own (no group), and counts each key.
+func readAll(ctx context.Context) (map[int]int, int, error) {
+	cl, err := newClient()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer cl.Close()
+	ends, err := kadm.NewClient(cl).ListEndOffsets(ctx, *topic)
+	if err != nil {
+		return nil, 0, err
+	}
+	want := map[int32]int64{}
+	var lerr error
+	ends.Each(func(o kadm.ListedOffset) {
+		if o.Err != nil {
+			lerr = o.Err
+		}
+		want[o.Partition] = o.Offset
+	})
+	if lerr != nil {
+		return nil, 0, lerr
+	}
+	assign := map[string]map[int32]kgo.Offset{*topic: {}}
+	for p := range want {
+		assign[*topic][p] = kgo.NewOffset().AtStart()
+	}
+	rd, err := newClient(kgo.ConsumePartitions(assign))
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rd.Close()
+	counts := map[int]int{}
+	total, strangers := 0, 0
+	reached := map[int32]bool{}
+	for p, end := range want {
+		if end == 0 {
+			reached[p] = true
+		}
+	}
+	rctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	for len(reached) < len(want) {
+		fs := rd.PollFetches(rctx)
+		if rctx.Err() != nil {
+			return nil, 0, fmt.Errorf("the independent read did not reach the end of every partition: %v", rctx.Err())
+		}
+		fs.EachError(func(_ string, p int32, err error) { logf("independent read, partition %d: %v", p, err) })
+		fs.EachRecord(func(r *kgo.Record) {
+			if r.Offset >= want[r.Partition] {
+				return
+			}
+			total++
+			if n, ok := parseKey(r.Key); ok {
+				counts[n]++
+			} else {
+				strangers++
+			}
+			if r.Offset+1 >= want[r.Partition] {
+				reached[r.Partition] = true
+			}
+		})
+	}
+	if strangers > 0 {
+		return counts, total, fmt.Errorf("%d records in the topic were not written by this test", strangers)
+	}
+	return counts, total, nil
+}
+
+// ---------------------------------------------------------------- smoke
+
