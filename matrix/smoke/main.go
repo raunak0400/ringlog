@@ -376,3 +376,267 @@ type timelineBroker struct {
 	DNS    []string `json:"dns"`
 }
 
+func rolling(rep *report) error {
+	if *admins == "" {
+		return fmt.Errorf("rolling needs -admin with every broker's admin URL")
+	}
+	http.DefaultClient.Timeout = 2 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), *maxRun+5*time.Minute)
+	defer cancel()
+	var brokers []*brokerState
+	for _, u := range strings.Split(*admins, ",") {
+		brokers = append(brokers, &brokerState{URL: strings.TrimRight(u, "/")})
+	}
+	rep.Facts["brokers"] = brokers
+	// Every broker must be up and ready before anything starts.
+	for _, b := range brokers {
+		deadline := time.Now().Add(3 * time.Minute)
+		for !ready(ctx, b.URL) {
+			if time.Now().After(deadline) {
+				return fmt.Errorf("%s never became ready", b.URL)
+			}
+			time.Sleep(time.Second)
+		}
+		st, err := startTime(ctx, b.URL)
+		if err != nil {
+			return err
+		}
+		b.StartTimes = []float64{st}
+	}
+	if err := createTopic(ctx); err != nil {
+		return err
+	}
+	producer, err := newClient(kgo.RequiredAcks(kgo.AllISRAcks()), kgo.RecordPartitioner(kgo.ManualPartitioner()),
+		kgo.RecordDeliveryTimeout(90*time.Second), kgo.ProduceRequestTimeout(10*time.Second))
+	if err != nil {
+		return err
+	}
+	defer producer.Close()
+	group := "g-" + *topic
+	consumer, err := newClient(kgo.ConsumerGroup(group), kgo.ConsumeTopics(*topic), kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+		kgo.SessionTimeout(15*time.Second), kgo.HeartbeatInterval(time.Second))
+	if err != nil {
+		return err
+	}
+	defer consumer.Close()
+
+	var mu sync.Mutex
+	acked := map[int]time.Time{}
+	unknown := 0
+	consumed := map[int]bool{}
+	var consumedAt []time.Time // when each record was first consumed, for the time series
+	sent := 0
+	began := time.Now()
+	stopProduce := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var inflight sync.WaitGroup
+		tick := time.NewTicker(time.Second / time.Duration(max(*ratePerSec, 1)))
+		defer tick.Stop()
+		for i := 0; ; i++ {
+			select {
+			case <-stopProduce:
+				inflight.Wait()
+				return
+			case <-tick.C:
+			}
+			mu.Lock()
+			sent = i + 1
+			mu.Unlock()
+			inflight.Add(1)
+			producer.Produce(ctx, &kgo.Record{Topic: *topic, Partition: int32(i % *partitions), Key: []byte(key(i)),
+				Value: []byte(fmt.Sprintf("rolling record %d", i))}, func(_ *kgo.Record, err error) {
+				mu.Lock()
+				if err == nil {
+					acked[i] = time.Now()
+				} else {
+					unknown++
+				}
+				mu.Unlock()
+				inflight.Done()
+			})
+		}
+	}()
+	stopConsume := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopConsume:
+				return
+			default:
+			}
+			pctx, c2 := context.WithTimeout(ctx, time.Second)
+			fs := consumer.PollFetches(pctx)
+			c2()
+			fs.EachRecord(func(r *kgo.Record) {
+				if n, ok := parseKey(r.Key); ok {
+					mu.Lock()
+					if !consumed[n] {
+						consumed[n] = true
+						consumedAt = append(consumedAt, time.Now())
+					}
+					mu.Unlock()
+				}
+			})
+		}
+	}()
+	logf("producing to %s and consuming in group %s; waiting for every broker to restart", *topic, group)
+
+	// Watch the brokers until each has restarted and all are ready again.
+	var lastRestart time.Time
+	var watchErr error
+	for {
+		time.Sleep(time.Second)
+		allRestarted, allReady := true, true
+		var line []timelineBroker
+		for _, b := range brokers {
+			st, err := startTime(ctx, b.URL)
+			tb := timelineBroker{Host: b.URL, Up: err == nil}
+			if err != nil {
+				b.DownPolls++
+				allReady = false
+				tb.Reason = "metrics: " + err.Error()
+			} else if st != b.StartTimes[len(b.StartTimes)-1] {
+				b.StartTimes = append(b.StartTimes, st)
+				b.Restarted = true
+				lastRestart = time.Now()
+				logf("%s restarted", b.URL)
+			}
+			allRestarted = allRestarted && b.Restarted
+			if err == nil {
+				tb.Ready, tb.Reason = readyWhy(ctx, b.URL)
+				if !tb.Ready {
+					allReady = false
+				}
+			}
+			if *timeline {
+				tb.DNS = lookup(ctx, b.URL)
+			}
+			line = append(line, tb)
+		}
+		if *timeline {
+			mu.Lock()
+			nAcked, nConsumed, nSent := len(acked), len(consumedAt), sent
+			mu.Unlock()
+			out, _ := json.Marshal(map[string]any{"t": time.Now().UTC().Format(time.RFC3339Nano),
+				"ms": time.Since(began).Milliseconds(), "sent": nSent, "acked": nAcked, "consumed": nConsumed, "brokers": line})
+			fmt.Println("TIMELINE " + string(out))
+		}
+		if allRestarted && allReady && time.Since(lastRestart) >= *settle && time.Since(began) >= *minRun {
+			break
+		}
+		if time.Since(began) > *maxRun {
+			watchErr = fmt.Errorf("after %s not every broker had restarted and become ready", *maxRun)
+			break
+		}
+	}
+	stoppedAt := time.Now()
+	close(stopProduce)
+	// Let the group catch up with everything acknowledged.
+	deadline := time.Now().Add(2 * time.Minute)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		missing := 0
+		for i := range acked {
+			if !consumed[i] {
+				missing++
+			}
+		}
+		done := missing == 0 && len(acked)+unknown >= sent
+		mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	close(stopConsume)
+	wg.Wait()
+	for _, b := range brokers {
+		b.Ready = ready(ctx, b.URL)
+	}
+
+	counts, total, rerr := readAll(ctx)
+	mu.Lock()
+	defer mu.Unlock()
+	lost, notConsumed := 0, 0
+	var ackTimes []time.Time
+	for i, at := range acked {
+		if counts[i] == 0 {
+			lost++
+		}
+		if !consumed[i] {
+			notConsumed++
+		}
+		ackTimes = append(ackTimes, at)
+	}
+	duplicates := 0
+	for _, n := range counts {
+		if n > 1 {
+			duplicates += n - 1
+		}
+	}
+	// How acknowledgements were spread over the run, in 10-second buckets, so the
+	// report shows production carried on through the restarts. The longest gap is
+	// measured over the acknowledgement times plus the moment production stopped, so
+	// acknowledgements that stop and never resume before the end still count as a gap.
+	sort.Slice(ackTimes, func(i, j int) bool { return ackTimes[i].Before(ackTimes[j]) })
+	buckets := per10s(began, ackTimes)
+	points := append(append([]time.Time{}, ackTimes...), stoppedAt)
+	sort.Slice(points, func(i, j int) bool { return points[i].Before(points[j]) })
+	longestGap := time.Duration(0)
+	var gapFrom, gapTo time.Time
+	for i := 1; i < len(points); i++ {
+		if g := points[i].Sub(points[i-1]); g > longestGap {
+			longestGap, gapFrom, gapTo = g, points[i-1], points[i]
+		}
+	}
+	f := rep.Facts
+	f["records_sent"], f["records_acknowledged"], f["sends_with_unknown_outcome"] = sent, len(acked), unknown
+	f["acknowledged_records_lost"], f["duplicates"], f["records_in_topic"] = lost, duplicates, total
+	f["acknowledged_records_not_consumed_by_group"] = notConsumed
+	f["acks_per_10s"], f["longest_gap_between_acks_ms"] = buckets, longestGap.Milliseconds()
+	f["consumed_per_10s"] = per10s(began, consumedAt)
+	if longestGap > 0 {
+		f["longest_gap_from"], f["longest_gap_to"] = gapFrom.UTC().Format(time.RFC3339Nano), gapTo.UTC().Format(time.RFC3339Nano)
+	}
+	f["max_gap_ms"] = maxGap.Milliseconds()
+	f["produce_seconds"] = stoppedAt.Sub(began).Seconds()
+	switch {
+	case watchErr != nil:
+		return watchErr
+	case rerr != nil:
+		return rerr
+	case len(acked) == 0:
+		return fmt.Errorf("nothing was acknowledged")
+	case lost > 0 || duplicates > 0:
+		return fmt.Errorf("%d acknowledged records lost, %d duplicates", lost, duplicates)
+	case notConsumed > 0:
+		return fmt.Errorf("the group never consumed %d acknowledged records", notConsumed)
+	case *maxGap > 0 && longestGap > *maxGap:
+		return fmt.Errorf("no record was acknowledged for %d ms, longer than the bound of %d ms", longestGap.Milliseconds(), maxGap.Milliseconds())
+	}
+	for _, b := range brokers {
+		if !b.Ready {
+			return fmt.Errorf("%s is not ready at the end", b.URL)
+		}
+	}
+	logf("%d acknowledged, 0 lost, 0 duplicates, %d with unknown outcome; every broker restarted", len(acked), unknown)
+	return nil
+}
+
+// per10s counts times in 10-second buckets from began.
+func per10s(began time.Time, times []time.Time) []int {
+	var buckets []int
+	for _, at := range times {
+		b := max(int(at.Sub(began)/(10*time.Second)), 0)
+		for len(buckets) <= b {
+			buckets = append(buckets, 0)
+		}
+		buckets[b]++
+	}
+	return buckets
+}
