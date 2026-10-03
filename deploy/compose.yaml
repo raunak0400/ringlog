@@ -1,0 +1,69 @@
+# A three-node Ringlog cluster.
+#   docker compose -f deploy/compose.yaml up -d --wait
+# Clients on the same Docker network bootstrap from ringlog-1:9092 (the nodes
+# advertise their service names, which only resolve inside the network). The
+# consoles are published on the host at http://localhost:9644, 9645 and 9646.
+# The CI job (scripts/ci-compose-smoke.sh) runs the franz-go smoke client inside
+# the network:
+#   docker compose -f deploy/compose.yaml --profile test run --rm smoke smoke -bootstrap ringlog-1:9092,ringlog-2:9092,ringlog-3:9092
+
+x-ringlog: &ringlog
+  image: ringlog:dev
+  build:
+    context: ..
+    target: broker
+  restart: unless-stopped
+  environment: &env
+    RINGLOG_CLUSTER: "1=ringlog-1:9092/ringlog-1:9192,2=ringlog-2:9092/ringlog-2:9192,3=ringlog-3:9092/ringlog-3:9192"
+    RINGLOG_PEER_LISTEN: "0.0.0.0:9192"
+    # In a cluster the address advertised to clients comes from RINGLOG_CLUSTER.
+    RINGLOG_ADVERTISE: ""
+  healthcheck:
+    test: ["CMD", "/ringlog", "probe", "http://127.0.0.1:9644/readyz"]
+    interval: 2s
+    timeout: 3s
+    retries: 60
+    start_period: 60s
+
+services:
+  ringlog-1:
+    <<: *ringlog
+    hostname: ringlog-1
+    environment:
+      <<: *env
+      RINGLOG_NODE_ID: "1"
+    volumes: ["data-1:/var/lib/ringlog"]
+    ports: ["9644:9644"]
+  ringlog-2:
+    <<: *ringlog
+    hostname: ringlog-2
+    environment:
+      <<: *env
+      RINGLOG_NODE_ID: "2"
+    volumes: ["data-2:/var/lib/ringlog"]
+    ports: ["9645:9644"]
+  ringlog-3:
+    <<: *ringlog
+    hostname: ringlog-3
+    environment:
+      <<: *env
+      RINGLOG_NODE_ID: "3"
+    volumes: ["data-3:/var/lib/ringlog"]
+    ports: ["9646:9644"]
+
+  # The test client, only with --profile test.
+  smoke:
+    image: rl-smoke:dev
+    build:
+      context: ..
+      target: smoke
+    profiles: ["test"]
+    depends_on:
+      ringlog-1: {condition: service_healthy}
+      ringlog-2: {condition: service_healthy}
+      ringlog-3: {condition: service_healthy}
+
+volumes:
+  data-1:
+  data-2:
+  data-3:
