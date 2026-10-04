@@ -1,0 +1,34 @@
+# The client of the Kubernetes rolling-restart test (scripts/ci-k8s-rolling.sh).
+# rl-smoke produces with acks=all and consumes in a group while it watches every
+# broker's start time; once all three have been restarted and are ready again it
+# stops and checks, with an independent read, that no acknowledged record was lost
+# or duplicated and that acknowledgements never stopped for longer than -max-gap.
+# Its verdict is the REPORT line of its log; a TIMELINE line each second records
+# every broker's /readyz reason and what the cluster DNS answers for its name.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: rl-rolling
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1500
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: rl-rolling}
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: rl-smoke
+          image: rl-smoke:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - rolling
+            - -bootstrap=ringlog-0.ringlog:9092,ringlog-1.ringlog:9092,ringlog-2.ringlog:9092
+            - -admin=http://ringlog-0.ringlog:9644,http://ringlog-1.ringlog:9644,http://ringlog-2.ringlog:9644
+            - -topic=rl-rolling
+            - -rate=100
+            - -settle=20s
+            - -max-duration=15m
+            # The longest the brokers may go without acknowledging anything while
+            # one pod at a time is replaced (docs/DESIGN.md 10.2 derives it).
+            - -max-gap=20s
