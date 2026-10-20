@@ -1,0 +1,287 @@
+name: ci
+
+# On every push: "test" is the fast suite. "matrix" is gate G1: every client cell
+# against real Apache Kafka and then against Ringlog, with the same scripts used
+# locally (on Linux the Kafka leg also covers topic deletion, which cannot run on the
+# Windows development machine). Gate G5: "image" builds the container images and
+# runs one; "compose" runs three brokers with Docker Compose and a franz-go client
+# inside their network; "kubernetes" restarts a three-pod StatefulSet on kind under
+# an acks=all producer and checks no acknowledged record was lost; "quickstart" runs
+# the README's quickstart commands, extracted from the README itself. Gate G6:
+# "wasm" builds the simulator for the browser and replays the native runs under
+# Node. Each of these uploads a JSON report.
+#
+# A push that changes only docs/ is skipped. README.md is rendered from
+# docs/README.tmpl.md, so a README change always runs everything, the quickstart
+# included.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**"]
+  pull_request:
+    paths-ignore: ["**.md", "docs/**"]
+  workflow_dispatch:
+    inputs:
+      recovery_scale:
+        description: "Multiplier for the storage-recovery trial counts in the reports job"
+        default: "10"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RINGLOG_DATA: ${{ github.workspace }}/.data
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: matrix/go.sum
+      - name: Fast suite
+        run: scripts/test.sh
+
+  matrix:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: matrix/go.sum
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: astral-sh/setup-uv@v5
+      - name: Cache the pinned Kafka distribution
+        uses: actions/cache@v4
+        with:
+          path: .data/kafka_2.13-4.4.0
+          key: kafka-2.13-4.4.0
+      - name: Fetch Kafka (the oracle) and verify its checksum
+        run: scripts/fetch-kafka.sh
+      - name: Install the clients at their pins
+        run: scripts/setup-clients.sh
+      - name: Client matrix, Kafka leg then Ringlog leg
+        # The summary step of matrix.sh prints the whole table and, one line per
+        # cell, the Kafka-leg result of the operations that can only be proven on
+        # Linux (topic deletion). The report itself is uploaded below.
+        run: scripts/matrix.sh -sweep -controls -report "$GITHUB_WORKSPACE/reports/matrix-ci.json"
+      - name: Three brokers, failover cells on Kafka and on Ringlog, then the chaos test
+        # Three small Kafka JVMs, then three Ringlog processes: each client keeps
+        # producing while the partition's leader is killed. Then the chaos test:
+        # hard kills under a franz-go producer and consumer group.
+        env:
+          RINGLOG_CHAOS_KILLS: "10"
+        run: scripts/cluster.sh -report "$GITHUB_WORKSPACE/reports/matrix-ci.json"
+      - name: Put the matrix table on the run's summary page
+        if: always()
+        run: |
+          if [ -f reports/MATRIX.md ]; then cat reports/MATRIX.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - name: Fault-injection tools available on this runner (used by the chaos-partitions job)
+        if: always()
+        run: |
+          sudo iptables -V || echo "iptables: not available"
+          tc -V || echo "tc: not available"
+      - name: Upload the matrix report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-report
+          if-no-files-found: error
+          path: |
+            reports/matrix-ci.json
+            reports/MATRIX.md
+      - name: Upload the brokers' logs when the job failed
+        # The runner keeps a run directory when a broker or a cluster fails to start
+        # (and the error it prints already ends with the logs' last lines). Logs and
+        # configuration only: Kafka's and Ringlog's segment files are also named
+        # *.log, so the data directories are excluded by name.
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-run-logs
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            .data/runs/**/*.log
+            .data/runs/**/*.properties
+            !.data/runs/**/kafka-data/**
+            !.data/runs/**/kafka-*-data/**
+            !.data/runs/**/ringlog-data/**
+            !.data/runs/**/ringlog-[0-9]/**
+            !.data/runs/**/captures/**
+
+  chaos-partitions:
+    # Gate G3's Linux variant of the chaos test: hard kills and real network
+    # partitions (iptables) between three Ringlog processes. Only on request. It
+    # cannot run on the Windows development machine, so this job is its only test.
+    if: github.event_name == 'workflow_dispatch'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: matrix/go.sum
+      - name: Chaos test with kills and network partitions
+        run: scripts/chaos-partitions.sh -report "$GITHUB_WORKSPACE/reports/chaos-partitions.json"
+      - name: The firewall is as it was
+        if: always()
+        run: sudo iptables -S INPUT
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chaos-partitions
+          path: reports/chaos-partitions.json
+
+  reports:
+    # Long randomised runs: only on request.
+    if: github.event_name == 'workflow_dispatch'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: matrix/go.sum
+      - name: Regenerate the test-derived reports at scale
+        env:
+          RINGLOG_RECOVERY_SCALE: ${{ inputs.recovery_scale }}
+          # A tenth of the campaign the committed report was made with: enough to
+          # show the simulator finds nothing on Linux either, within a runner's time.
+          RINGLOG_SIM_SEEDS: "1000"
+          RINGLOG_SIM_PLANT_SEEDS: "50"
+          RINGLOG_SIM_DET_SEEDS: "20"
+        run: scripts/reports.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reports
+          path: reports/*.json
+
+  wasm:
+    # Gate G6: the simulator built for the browser replays the native runs under
+    # Node, call for call (also part of the fast suite); this job keeps the report.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Versions
+        run: |
+          go version
+          node --version
+      - name: Build for GOOS=js GOARCH=wasm and compare with the native simulator
+        run: scripts/wasm.sh -report "$GITHUB_WORKSPACE/reports/wasm-ci.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wasm-report
+          path: |
+            reports/wasm-ci.json
+            .data/runs/wasm/*.json
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build both images, run the broker image alone and check it
+        run: scripts/ci-image.sh -report "$GITHUB_WORKSPACE/reports/image-ci.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: image-report
+          path: reports/image-ci.json
+
+  compose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Three brokers with Compose, franz-go smoke client inside the network
+        run: scripts/ci-compose-smoke.sh -report "$GITHUB_WORKSPACE/reports/compose-ci.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compose-report
+          path: reports/compose-ci.json
+
+  kubernetes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rolling restart of the StatefulSet on kind under an acks=all producer
+        run: scripts/ci-k8s-rolling.sh -report "$GITHUB_WORKSPACE/reports/kubernetes-rolling-ci.json"
+      - name: Pack the evidence (pod logs, readiness and DNS timeline, sockets), passed or not
+        if: always()
+        run: tar -czf k8s-evidence.tgz -C "$RINGLOG_DATA/k8s" evidence || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kubernetes-report
+          path: |
+            reports/kubernetes-rolling-ci.json
+            k8s-evidence.tgz
+
+  quickstart:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Cache the pinned Kafka distribution
+        uses: actions/cache@v4
+        with:
+          path: .data/kafka_2.13-4.4.0
+          key: kafka-2.13-4.4.0
+      - name: Fetch Kafka's command-line tools and verify the checksum
+        run: scripts/fetch-kafka.sh
+      - name: Versions
+        run: |
+          go version
+          java -version
+          .data/kafka_2.13-4.4.0/bin/kafka-topics.sh --version
+      - name: The README quickstart, commands taken from README.md
+        run: scripts/quickstart.sh -report "$GITHUB_WORKSPACE/reports/quickstart-ci.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quickstart-report
+          path: reports/quickstart-ci.json
