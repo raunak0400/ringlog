@@ -1,0 +1,96 @@
+{
+  "meta": {
+    "command": "scripts/rolling-local.sh -report reports/rolling-local.json",
+    "date": "2026-12-08T12:45:52Z",
+    "git_commit": "7f236555a24b2002811a378b94a27d42755132dc",
+    "git_dirty": false,
+    "go": "go1.27.4",
+    "machine": "11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz, 16 logical CPUs, 16 GB RAM, MINGW64_NT",
+    "cpus": 16,
+    "os": "windows/amd64",
+    "ci_run": "",
+    "ci_sha": "",
+    "written_by": "scripts/report.py",
+    "setup": "three ringlog processes on one machine; each in turn killed (on Windows: terminated without a clean shutdown), restarted and waited for until ready"
+  },
+  "rolling": {
+    "mode": "rolling",
+    "status": "pass",
+    "started": "2026-12-08T12:45:07.1747562Z",
+    "seconds": 36.2743529,
+    "facts": {
+      "acknowledged_records_lost": 0,
+      "acknowledged_records_not_consumed_by_group": 0,
+      "acks_per_10s": [
+        999,
+        703,
+        1119
+      ],
+      "bootstrap": "127.0.0.1:19092,127.0.0.1:19093,127.0.0.1:19094",
+      "brokers": [
+        {
+          "url": "http://127.0.0.1:19644",
+          "start_times_seen": [
+            1796733907.125,
+            1796733924.245
+          ],
+          "restarted": true,
+          "ready_at_end": true,
+          "polls_unreachable": 2
+        },
+        {
+          "url": "http://127.0.0.1:19645",
+          "start_times_seen": [
+            1796733907.126,
+            1796733927.516
+          ],
+          "restarted": true,
+          "ready_at_end": true,
+          "polls_unreachable": 2
+        },
+        {
+          "url": "http://127.0.0.1:19646",
+          "start_times_seen": [
+            1796733907.127,
+            1796733931.904
+          ],
+          "restarted": true,
+          "ready_at_end": true,
+          "polls_unreachable": 2
+        }
+      ],
+      "consumed_per_10s": [
+        999,
+        703,
+        1119
+      ],
+      "duplicates": 0,
+      "longest_gap_between_acks_ms": 923,
+      "longest_gap_from": "2026-12-08T12:45:29.7617678Z",
+      "longest_gap_to": "2026-12-08T12:45:30.6855146Z",
+      "max_gap_ms": 0,
+      "produce_seconds": 28.2140303,
+      "records_acknowledged": 2821,
+      "records_in_topic": 2821,
+      "records_sent": 2821,
+      "sends_with_unknown_outcome": 0,
+      "topic": "rl-rolling-1796733907"
+    }
+  },
+  "smoke": {
+    "mode": "smoke",
+    "status": "pass",
+    "started": "2026-12-08T12:45:43.5941798Z",
+    "seconds": 8.5192797,
+    "facts": {
+      "bootstrap": "127.0.0.1:19092,127.0.0.1:19093,127.0.0.1:19094",
+      "committed_offsets_sum": 300,
+      "duplicates": 0,
+      "missing": 0,
+      "records_acknowledged": 300,
+      "records_consumed_by_group": 300,
+      "topic": "rl-smoke-1796733943"
+    }
+  },
+  "passed": true
+}
