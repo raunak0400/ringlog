@@ -1,0 +1,90 @@
+{
+  "meta": {
+    "command": "scripts/ci-k8s-rolling.sh -reps 1",
+    "date": "2026-12-08T12:16:55Z",
+    "git_commit": "7f236555a24b2002811a378b94a27d42755132dc",
+    "git_dirty": false,
+    "go": "go1.27.4",
+    "machine": "AMD EPYC 9V74 80-Core Processor, 2 logical CPUs, 8 GB RAM, Linux",
+    "cpus": 2,
+    "os": "linux/x86_64",
+    "ci_run": "48057278539",
+    "ci_sha": "7f236555a24b2002811a378b94a27d42755132dc",
+    "written_by": "scripts/report.py",
+    "kind": "kind v0.33.0 go1.26.7 linux/amd64",
+    "kubernetes": "v1.37.0"
+  },
+  "passed": true,
+  "last_step": "done",
+  "job": "succeeded",
+  "rolling": {
+    "mode": "rolling",
+    "status": "pass",
+    "started": "2026-12-08T12:15:48.267287195Z",
+    "seconds": 62.310897867,
+    "facts": {
+      "acknowledged_records_lost": 0,
+      "acknowledged_records_not_consumed_by_group": 0,
+      "acks_per_10s": [
+        978,
+        1020,
+        788,
+        1180,
+        984,
+        365
+      ],
+      "bootstrap": "ringlog-0.ringlog:9092,ringlog-1.ringlog:9092,ringlog-2.ringlog:9092",
+      "brokers": [
+        {
+          "url": "http://ringlog-0.ringlog:9644",
+          "start_times_seen": [
+            1796732143.15,
+            1796732184.641
+          ],
+          "restarted": true,
+          "ready_at_end": true,
+          "polls_unreachable": 2
+        },
+        {
+          "url": "http://ringlog-1.ringlog:9644",
+          "start_times_seen": [
+            1796732143.239,
+            1796732181.112
+          ],
+          "restarted": true,
+          "ready_at_end": true,
+          "polls_unreachable": 2
+        },
+        {
+          "url": "http://ringlog-2.ringlog:9644",
+          "start_times_seen": [
+            1796732143.251,
+            1796732176.453
+          ],
+          "restarted": true,
+          "ready_at_end": true,
+          "polls_unreachable": 2
+        }
+      ],
+      "consumed_per_10s": [
+        978,
+        1020,
+        788,
+        1180,
+        984,
+        365
+      ],
+      "duplicates": 0,
+      "longest_gap_between_acks_ms": 5531,
+      "longest_gap_from": "2026-12-08T12:16:23.390068609Z",
+      "longest_gap_to": "2026-12-08T12:16:28.921827384Z",
+      "max_gap_ms": 20000,
+      "produce_seconds": 53.366769009,
+      "records_acknowledged": 5315,
+      "records_in_topic": 5315,
+      "records_sent": 5315,
+      "sends_with_unknown_outcome": 0,
+      "topic": "rl-rolling"
+    }
+  }
+}
