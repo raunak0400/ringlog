@@ -1,0 +1,399 @@
+# Build notes: what broke and how it was found
+
+A running record of things that actually went wrong during the build, written down while
+fresh. Each entry says what happened, how it was noticed, and what changed. Commit hashes are in `git log`.
+
+## Milestone 1
+
+**1. A restarted node handed a new topic the id of an existing one.**
+Found by the determinism script (`internal/core/determinism_test.go`) on its first run,
+not by any client test. The node seeds its random source from a configured seed. After a
+restart it seeded again from the same value, replayed the same stream, and generated the
+same "random" topic id it had generated in its previous life. Two live topics then had
+one id, so one directory, and deleting one pulled the files from under the other
+(`shutdown: directory topics/ce56...-0 does not exist`). The real server seeds from the
+operating system, so real clients would never have shown this; a simulator with fixed
+seeds would have hit it constantly. Fix: every start is a new incarnation (a boot counter
+in the `node` file, made durable before use, is mixed into the seed); new ids are checked
+against live and in-flight topics; the metadata state machine refuses a duplicate id.
+
+**2. The batch checksum does not cover two header fields, and the first recovery test
+did not know that.**
+Kafka's batch CRC starts at the attributes field; the base offset and the partition
+leader epoch before it are deliberately unprotected so a broker can rewrite them. Designing
+the recovery test ("corrupt random bytes after the synced point; nothing invalid may
+survive") made the gap concrete: a flipped bit in either field passes the CRC. Recovery
+now cross-checks both against what the log knows independently: offsets must be
+contiguous, and a batch's epoch must be the one the epoch table gives for its offset.
+That in turn required a new invariant (I7: a batch is only ever appended under a started
+epoch), which changed `Log.Append` to take no epoch argument at all.
+
+**3. librdkafka silently stopped compressing with LZ4.**
+The `produce-lz4` cell for confluent-kafka-python passed against Kafka and failed against
+Ringlog with "record is stored in a batch with codec 0, want 3". The client reported
+success and every record arrived. It was caught only because the test's independent
+reader checks the codec bits of the stored batch instead of trusting the client.
+Cause: librdkafka decides which features a broker has from the API keys it advertises,
+and it keys LZ4 support off the presence of FindCoordinator. Ringlog did not serve
+FindCoordinator yet (groups are milestone 2), so librdkafka quietly sent plain batches.
+Fix: serve FindCoordinator now; its answer (this node coordinates every group) is already
+true on one node.
+
+**4. Killing Kafka did not kill Kafka.**
+The harness started the broker with `java ...` and stopped it with a process kill. On
+Windows the `java` on PATH is Oracle's launcher stub, which starts the real JVM as a
+child; killing the stub left the broker running, and the harness then deleted the data
+directory under it. Found from an unexplained `Shutdown broker because all log dirs have
+failed` in a run that had "finished". Fix: ask the JVM for `java.home` and start
+`<java.home>/bin/java` directly, so the process started is the process stopped; processes
+are only ever stopped by the handle the harness holds, never by name.
+
+**5. Test data made the oracle delete data, which crashes the oracle.**
+Seed records carried fixed timestamps from 2023. Kafka's retention thread, 30 seconds
+after start, judged them older than seven days and deleted the segment. On Windows that
+shuts Kafka down (it cannot rename a memory-mapped index), and the rest of the run hung
+against a dead broker. Fix: retention is off in the oracle's configuration, seed
+timestamps are one hour old, and the runner checks the broker process is alive before
+every cell.
+
+**6. A determinism test that mostly tested nothing.**
+The first determinism script passed while emitting about 80 outputs per 500 steps. The
+script tracked which connections had a request outstanding but only cleared that when a
+response came at the end of a batch; responses emitted inside a batch left their
+connection "busy" forever, so most steps were skipped. Found by printing the node's
+counters out of suspicion at how quickly it passed. Fix: the bookkeeping, plus an
+assertion in the test that the script produced a minimum number of outputs, so an idle
+script fails instead of passing.
+
+**7. Kafka's own tool rejected Ringlog's index files.**
+The design claimed "segment and index files use Kafka's on-disk formats". The first time
+`kafka-dump-log` was pointed at files Ringlog had written (`rl-matrix -dump-log`) the
+segment files passed and every index file failed: `Index offset: 163, log offset: 180`.
+Kafka keys an index entry by the *last* offset of the batch it points at; Ringlog had
+used the first. Lookups worked either way, so no test of Ringlog's own could have
+noticed. Fixed by adopting Kafka's convention; the check now reads 7 segments, 135
+batches and 12 index files clean on every Ringlog leg of the matrix.
+
+**8. Recovery spent its time clearing memory.**
+The recovery test took 16.7 s for 1500 trials on an in-memory disk. A CPU profile showed
+`memclrNoHeapPointers` on top: every segment scan allocated a one-megabyte read buffer,
+whatever the segment's size. Sizing the buffer to the segment made it 0.44 s. It would
+have cost real start-up time on a broker with many small partitions.
+
+**9. A new partition's directory was never made durable, and the simulated disk could
+not show it.**
+Found in review, not by a test. `storage.Open` synced the new log's own directory but
+never the parent, so on a real disk a crash could remove a freshly created partition
+directory together with segments that had been synced and acknowledged. No crash test
+could notice, because MemFS treated directories as durable from the moment they were
+made. The model was fixed first: a directory entry is now durable only after its parent
+is synced, and a crash may take an unsynced directory with everything in it. With that,
+1046 of 2000 crash trials in the storage test failed and the core's crash test failed on
+its first seed. Then the code was fixed (sync the parent when a log is created; sync the
+root after creating `topics/`) and both went back to zero. Lesson kept: a simulated disk
+only finds the bugs it is honest enough to model.
+
+**10. The check added in entry 2 made a small file able to destroy a log.**
+Also found in review. Once recovery compared every batch's epoch with the epoch table, a
+lost or half-written `epochs` file would have made recovery cut valid, synced batches.
+The file now ends with a CRC-32C of its contents. A missing or damaged table is never
+trusted: recovery falls back to the checks that need no table, then rebuilds the table
+from the batch headers. A test damages the file five ways and requires every batch back.
+
+**11. Smaller things.**
+- The confluent-kafka `AdminClient` was a temporary; Python collected it before its
+  future resolved (`_DESTROY: Broker handle destroyed`). Real Kafka showed it, so the
+  test was wrong, not the broker.
+- kafka-python sends tiny batches uncompressed even when a codec is configured, so the
+  small "capture" workload needs enough data per batch for the codec cells to mean
+  anything.
+- `fsync` on this laptop's system disk takes about 21 ms; on the data disk 0.4 ms. Tests
+  that sync real files run 50 times slower from the default temp directory.
+- Topic deletion against Kafka on Windows was confirmed, not assumed, to shut the broker
+  down: the client's delete call succeeds, then the broker fails renaming the directory.
+  The Kafka leg of that operation therefore runs in Linux CI only.
+
+## Milestone 2
+
+**12. A test that failed one run in four, and only when the whole suite ran.**
+Reported by an independent run: `ringlog/internal/server` failed once under
+`scripts/test.sh`, then passed ten times alone. Reproduced by running the full suite
+eight times in a row: two failures, both the same line of a different file,
+`rename <dir>/node.tmp <dir>/node: The process cannot access the file because it is being
+used by another process` (and the same for `clean-shutdown.tmp`). Every atomic file
+replace in the broker is write, sync, close, rename; the rename was losing a race with
+something outside the process.
+
+To find out whether that something was Ringlog, a 40-line probe did nothing but write,
+sync, close and rename a small file 4000 times, with none of Ringlog's code, while the
+test suite loaded the machine. It failed 1 time in 4000 on each of two disks with the
+same error, and every failure succeeded on a later attempt (within 3 ms on one disk,
+160 ms on the other). So it is the platform: on Windows a file cannot be renamed while
+any process holds it open without delete sharing, and virus scanners and indexers open
+files moments after they are written. The server test does dozens of atomic replaces per
+run (the node file, one epoch table per partition, clean-shutdown markers), which is why
+it was the one to fail, and load widens the window.
+
+A broker that fails a partition because a scanner looked at a file is wrong, so this is
+a product fix and not a test fix. The Windows disk layer (`storage/osfs_windows.go`, the
+host side, never the deterministic core) now retries a rename or removal for a bounded
+two seconds, only for the two error codes a foreign handle causes, which is what Go's
+own toolchain does for the same reason. A test reproduces the situation on purpose: it
+holds the destination open for 150 ms and requires the atomic write to succeed, then
+holds it for good and requires an error after the bound. It failed before the fix. The
+full suite then ran 12 times in a row without a failure, where before it had failed 2
+runs in 8 (if nothing had changed, 12 clean runs would have about a 3% chance).
+
+**13. Compaction threw away acknowledged offset commits, twice, for mirror-image reasons.**
+Found by the crash test for committed offsets (`TestCommittedOffsetsSurviveACrash`),
+which commits offsets, lets compaction run, crashes the node at a random point and
+requires every acknowledged commit to still be what OffsetFetch returns.
+
+First failure (seed 30): `acknowledged offset 11, after the crash the broker says -1`.
+The coordinator noted "the latest offset of this key" when it *appended* a commit record.
+Compaction ran, saw that an older, durable record was superseded, and dropped it, while
+the newer record was still unsynced in the active segment. Then the node crashed: the new
+record was never on disk, the old one was gone.
+
+The fix was to note a key's latest offset only when its record is committed. That
+produced the second failure (seed 75): `acknowledged offset 35, the broker says 29`. A
+segment that fills up is sealed and synced at once, so a sealed segment can hold records
+that are durable but not yet committed. Compaction looked at such a record, found that
+the key's noted latest offset was still the older one (correctly: the new one was not
+committed yet), concluded the new record was the stale one, and dropped it. A moment
+later it was committed and acknowledged, and it no longer existed.
+
+Both are the same rule seen from two sides, and it is now written into the code:
+compaction may only judge records below the high watermark, using only knowledge that is
+itself committed. This is exactly what Raft will need in milestone 3 (never compact above
+the commit index), and it was found on a single node.
+
+**14. kafka-python stalls a rebalance if you poll it the wrong way.**
+The first kafka-python driver ran three group members on one thread, polling each for
+50 ms in turn. Against real Kafka the rebalance sometimes took the full 30-second
+rebalance timeout and the cell failed one run in three. With each member polling on its
+own thread, which is how the library is meant to be used, it settles in seconds. Kafka
+showed the problem, so the test was wrong, not a broker.
+
+**15. Truncating a log was not crash-safe, and nothing had ever truncated one.**
+`Log.TruncateTo` existed since milestone 1 for Raft's benefit and no single-node broker
+ever called it. Before writing any replication code I wrote the test that the compaction
+code already had: stop the simulated disk after every single operation of a truncation,
+crash, reopen. The third stopping point failed to reopen at all:
+`corruption in a sealed segment: valid data ends at byte 444 of 567`. The truncation had
+removed the later segment files (not yet durable, so the crash brought them back) and
+shortened the segment containing the cut (also not yet durable, so the crash left it at
+an arbitrary length). Recovery then saw a damaged segment that was not the last one,
+which it rightly refuses to repair by guessing.
+
+No ordering of those steps is safe by itself, because the intermediate states are not
+cuts of any log. The fix is a redo marker: the target of the truncation is written to a
+small file, atomically, before anything is touched, and `Open` finishes a truncation it
+finds announced before it trusts any segment. The same test now passes at every stopping
+point, and a follower in milestone 3 would have hit this the first time it crashed while
+dropping a deposed leader's entries.
+
+**16. The simulator's first real catch: a node with a stale image said "nothing committed".**
+The first campaign over the five-node profile reported, on 2 of 25 seeds,
+`4: group sim-group-2: the committed offset read back is 0, but 2 was acknowledged before
+the read was sent`. No planted bug was switched on. The simulated reader had sent its
+OffsetFetch to an arbitrary node, as a client with stale metadata would, and that node
+had recently restarted: its metadata image did not yet contain `__consumer_offsets`.
+The single-node code path for "the offsets topic does not exist" answers "no error,
+nothing committed", which is right on one node and wrong in a cluster, where the same
+observation only shows that this node is behind. It now answers
+`COORDINATOR_NOT_AVAILABLE` unless it is the only node.
+
+Two things made the simulator find it within minutes of existing: the readers do not
+only ask the node they believe is the coordinator, and invariant 4 is stated against
+what the client was *told* before it asked, not against the broker's own state.
+
+**17. Two planted bugs the checker barely sees, and why that is a finding and not a gap.**
+Seven bugs are planted behind test-only flags. Five are caught often, each by the
+invariant it was written to break. Two are not. Removing the "commit only in your own
+term" rule is never detected: in this design a new leader's marker is sent in the same
+message as the older entries it protects, so a follower's acknowledgement always covers
+both, and the rule is never the one that decides. I tried to make it bite by sending
+entries in small messages; it still did not. Removing the term check from replication is
+caught in only a few runs in a hundred: a leader that cannot reach a quorum steps down
+within two election timeouts, so a stale leader rarely lives long enough to be believed.
+Both rows stay in the README table with their real rates. A table of planted bugs in
+which everything scores 100% would say more about the choice of bugs than about the
+checker.
+
+A third row joined them in the final run. `no-read-barrier` had fired in a few early
+runs; after the stale-image bug of entry 16 was fixed it fired in none of 1,500. Those
+early detections had been the other bug showing through. The barrier's real failure
+needs a deposed coordinator to be asked at the right instant, and the simulated clients
+do not hunt for that. That is a gap in the simulator's clients, stated as one.
+
+**18. Two bugs 9,000 clean simulator seeds did not find, found by reading.**
+A review of the follower code before the long campaign turned up state that outlived
+the leader it belonged to. A follower owes its leader an answer at the end of the batch
+of events, and remembered two things for it: the position to acknowledge and the round
+number to echo (the leader's read barrier waits for answers to messages it sent *after*
+a read arrived, and tells them by round number). Neither was cleared when the term
+changed.
+
+So, first: a follower that had served a leader whose counter stood at 500 answered
+"round 500" to a new leader whose counter stood at 4, and the new leader would have
+taken that for an answer to messages it had not sent yet: every OffsetFetch barrier
+passed at once, and a deposed coordinator could have served a stale offset, which is
+precisely what the barrier exists to prevent. Second: if messages from the old and the
+new leader arrived in the same batch of events and the second made the follower
+truncate, the answer still carried the old, longer position, to a leader that might
+count it.
+
+Both are now tests that drive one follower by hand (`internal/core/raft_test.go`), and
+both failed before the fix. The simulator had not caught either: the first needs a stale
+coordinator to be asked at exactly the wrong moment (the planted `no-read-barrier` bug
+itself fires in only a few seeds in a hundred), the second needs two leaders' messages
+in one batch. A clean campaign is evidence about what the campaign reaches, not about
+what it does not.
+
+**19. One seed in 30,000 "did not converge", and it was the simulator's own client.**
+The first full campaign (10,000 seeds of each of three profiles, at 7e8b947) found no
+invariant violation and one run that did not converge after healing: seed 6256 of the
+five-node profile, reported as "the data topic was never created". Reproducing that seed
+with the nodes' state printed showed the opposite: the topic existed on every node, its
+partitions had leaders. What had not happened was the simulated admin client *hearing*
+so. In eight seconds with fifteen crashes and eleven partitions the metadata group went
+through thirteen terms; every answer to the admin's CreateTopics was lost or arrived
+from a node that had just stopped being the controller; and the admin was written to
+give up when the fault phase ended, with the producers still waiting for its word.
+
+The broker was right and the test client was wrong, so the client was fixed (it keeps
+asking until it is answered, as a real admin tool retries) and the message corrected.
+The campaign was then run again in full; the numbers in the README are from that second
+run, and this note is the record of the first.
+
+**20. Making the read barrier's planted bug catchable took a new kind of fault.**
+With the barrier removed, nothing failed: not in 1,500 simulator runs, not in any test.
+The first attempt to close that gap was a better client: a "hunter" that reads a
+committer's offset from every node in turn, and a committer that abandons a silent
+coordinator after 150 ms instead of 800. Still nothing in 450 runs. Working through the
+timeline explained why. A coordinator cut off from its peers steps down after two
+election timeouts without an answer; its successor cannot even be elected before one
+election timeout has passed, and then has to commit its marker and load the groups
+before it acknowledges anything. The stale coordinator is gone before there is anything
+newer than what it remembers. And a coordinator that was merely paused finds its
+successor's messages at the head of its queue when it wakes, and steps down before it
+reads the client's request. With clocks that work, check-quorum hides the bug the
+barrier is there for.
+
+So the fault that matters is a clock that cannot be trusted, which is precisely the
+assumption a read barrier exists to avoid. The simulator now has one: a node's clock
+stands still for a while (as a suspended virtual machine's does) while the node keeps
+handling requests. In a profile built around it (`clocks-3`: frequent partitions, long
+stalls) the planted bug is caught in about a fifth of the seeds (97 of 500, 19.4%, in the
+committed `reports/sim.json`; while the fault was being built, a smaller run was noted here
+as "about a quarter"), always by invariant 4 and always by the hunter: "node 2 answered a read with committed offset 41, but 46 was
+acknowledged before the read was sent". The unmodified broker passes the same profile.
+
+**21. Stalled clocks: nine failing seeds, six of them the simulator's fault and three the broker's.**
+The first campaign with the new fault (entry 20) was not clean: 7 of 20,000 seeds in the
+two profiles with clock stalls reported violations, with no bug planted. The rerun
+after the fixes below found 2 more of the first kind, from a second way the simulator
+could reorder a paused node's inbox (it would take a newer event from its queue in the
+middle of handing over the older ones). Each rerun was a full one; the numbers in the
+README are from the first campaign that was clean from start to finish.
+
+Four (then six) were the simulator. A committed offset was read back as 35 after 36 had been
+acknowledged, on one node, in one term. The log really did hold 36 before 35: the
+simulator's slow-disk model re-queued each event that arrived during a pause at the end
+of the pause, and two overlapping pauses could hand a node two requests in the opposite
+order to their arrival, 200 ms apart. No real process does that to its inbox. A paused
+node now has an ordered inbox. (Two of the six I traced event by event, down to the two
+appends arriving at the coordinator in the wrong order; the other four stopped
+reproducing with the ordering fixes alone.)
+
+Three were the broker, and survive that fix. With its clock standing still a leader
+never notices it has lost its quorum, so it goes on believing. A reader that had
+consumed up to offset 125 from the new leader asked the old one and was told
+`OFFSET_OUT_OF_RANGE`: true of the old leader's shorter log, false of the partition,
+and a real consumer would have reset its position. Twice an idempotent producer was
+told `OUT_OF_ORDER_SEQUENCE_NUMBER` by a leader that simply lacked its latest batches;
+a real producer treats that as fatal. Both verdicts now wait for a quorum to confirm the
+leadership, like OffsetFetch does, and answer `NOT_LEADER_OR_FOLLOWER` otherwise. The
+nine seeds, with seed 6256 of entry 19, are kept as `TestSeedsThatOnceFailed`
+(`internal/sim/debug_test.go`), each labelled with what it exposed. The broker's three are
+clocks-3 seeds 9119 (`OFFSET_OUT_OF_RANGE`), 9300 and 9851 (`OUT_OF_ORDER_SEQUENCE_NUMBER`):
+with the fix of `af00e5e` reverted in a scratch copy of that commit, exactly those three
+fail again, with those errors, and the four simulator seeds of that commit do not
+(checked on 2026-12-08).
+
+The design document's list of limits used to say a stale leader's answers are "stale but never wrong". That was
+written from the armchair. It took a fault that breaks the clock, and a checker that
+judges what the client was told, to find the two answers for which it was false.
+
+**22. The first "broker crash" of the benchmark work was the profiler.**
+To find where the broker spends its time I added a CPU profile switched on by an
+environment variable. The second profiling run, with `--fsync always`, ended with the
+broker dead and Kafka's producer tool hanging: `fatal error: unexpected signal during
+runtime execution`, an access violation. The trace is entirely inside the Go runtime's
+own profiling thread (`runtime.profileLoop` -> `sigprof` -> `unwinder.initAt`), walking
+the stack of a thread that was inside a file sync. No Ringlog frame is involved, the
+same load without the profiler runs for as long as asked, and the profile with
+`--fsync never` completes. So: Go 1.27.4's CPU profiler on Windows can crash the
+process it profiles. The switch stays (it is off unless asked for, and it found what it
+was for), with this note as its warning; profiles for this milestone were taken with
+`--fsync never`.
+
+**23. A matrix cell failed against real Kafka once in CI: the test was racing the broker.**
+CI run 47466541841 failed on the Kafka leg, not on Ringlog: `kafka sarama
+produce-acks-0 fail 30.2s 500 of 500 produced records are missing from the log`. The
+same commit had passed that cell an hour earlier. A cell that fails against the oracle
+is a flaw in the test, so the matrix said `invalid_fails_on_kafka: 1`, as it should.
+
+The cell created a topic and at once started a client that produces with `acks=0`. A
+successful CreateTopics does not mean the broker will accept a produce yet. Kafka 4.4.0's
+`BrokerMetadataPublisher.onMetadataUpdate` first publishes the new metadata image
+(`metadataCache.setImage`, line 130) and only then creates the partitions
+(`replicaManager.applyDelta`, line 148). In between, a Metadata request already lists
+the topic with a leader, and a produce is refused with a retriable error. Every client
+retries that, except one that asked for no answer: for `acks=0` `KafkaApis` (lines 512
+to 525) logs "Closing connection due to error during produce request ... with ack=0"
+and closes the connection, and everything the client sent is gone, silently. The two Go
+clients start in milliseconds, which is how one of them landed in the window on a
+two-core runner.
+
+What I could not do is reproduce it here: 240 topics created and produced to at once
+with `acks=0` (150 of them with the Sarama driver itself, 30 with Kafka's data on the
+slow system disk) lost nothing on this laptop. So the cause is established from Kafka's
+source and the shape of the failure (all 500 records, one fast client, one run in many),
+not from a reproduction, and I am saying so.
+
+The fix does not sleep. After creating a topic the harness now waits until every
+partition answers an offset lookup without error, which is answered by the same part of
+the broker that accepts a produce (`waitWritable`). It applies to every cell that
+creates a topic through the harness, which covers all six `acks=0` cells; the other
+cells' clients were never at risk, because they get an answer and retry. And so that a
+recurrence would name its own cause, a cell that fails on the Kafka leg now carries
+what Kafka's log said while it ran. The experiment is kept as a skipped test
+(`matrix/runner/acks0_experiment_test.go`).
+
+After the change the six `acks=0` cells were run against real Kafka eight times in a
+row: 48 of 48 passed. That shows the wait does no harm; since the failure never
+occurred on this machine before the change either, it does not show the race is gone.
+Only CI runs over time can, and the log evidence is there for the day one does not.
+Since the change the cell has passed against Kafka in three Linux CI runs out of three
+(47563567289, 47565453524 and 47567416770, all at commit 62e33e3). That is three runs,
+not a proof. (Later: as of run 48057278539 on 2026-12-08, the six `acks=0` cells had
+passed against Kafka in all twelve CI runs since the change, per each run's
+`matrix-report` artifact; still not a proof.)
+
+**24. The benchmark was polite to its own numbers and rude to everyone else.**
+The first head-to-head session that ran while the laptop was busy (95% CPU load from
+other work) recorded a sixth of its neighbours' throughput, so the harness was taught
+to sample the load for 30 seconds before every session and to wait for a quiet machine
+by a fixed rule. It waited inside the lock that serialises timing-sensitive work on the
+laptop. On a machine that was rarely quiet that meant the five-run series held the lock
+almost without a break for two hours, most of it spent waiting, and another builder's
+benchmark could not start. Nothing was wrong with the numbers and everything with the
+manners. `scripts/bench.sh` now takes the benchmark in slices of at most 25 minutes
+with a rest between them, does all its waiting outside the lock, and the harness
+resumes from the sessions already in its report (`-bench-budget-minutes`,
+`-bench-resume`). The committed `reports/bench.json` was made before that, in one
+piece; nine of its fifteen sessions started above the 15% load bar, and the README
+prints each session beside its load rather than hiding that in a median.
+
