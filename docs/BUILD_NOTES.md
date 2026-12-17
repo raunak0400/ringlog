@@ -397,3 +397,298 @@ resumes from the sessions already in its report (`-bench-budget-minutes`,
 piece; nine of its fifteen sessions started above the 15% load bar, and the README
 prints each session beside its load rather than hiding that in a median.
 
+## Milestone 5 in CI
+
+**25. A broker in the three-broker step died at start-up three times, and why is still unknown.**
+The `matrix` job's three-broker step failed in three CI runs in a row: run 47573844850 at
+`ee3399a`, then run 47996516515 at `dcd4420`, attempts 1 and 2. Each time a cluster's
+node 2 exited before opening its port: Kafka's node 2 in all three, and in attempt 1 of
+the second run Ringlog's node 2 as well. All the job printed was "process exited
+during start-up: exit status 1" and the path of a run directory that the runner then
+deleted and CI never uploaded. So the one piece of evidence that mattered, the dead
+broker's own log, was thrown away, three times.
+
+Two changes followed. The first was to make the next failure readable: `22c8f29` makes
+a start-up failure quote the tail of each log the broker wrote (and its error lines,
+`bfe2f9e`), probe every port before a start and report a busy one by address, and keep
+the run directory, which the job now uploads when it fails. The second was a guess:
+the runner's fixed ports (39092 to 39611) sat inside Linux's ephemeral range (32768 to
+60999), where the kernel may hand the same port to an outgoing connection, and a broker
+that then binds it exits. Only node 2's ports were even, and Linux tries even ports
+first for `connect()`. That fits the pattern; it was never confirmed. `c49fc1c` moved
+every fixed port to 29xxx, and `ports_test.go` fails if one returns to the range.
+
+Since then the step has passed three times: run 48003645539 at `22c8f29` (diagnostics,
+but still the old ports), and runs 48006616289 and 48009512786 at `420a2a7` (new ports).
+The pass on the old ports is the awkward part: it means the failure was intermittent
+before the move too, so three green runs cannot show the move fixed anything. The root
+cause is unconfirmed. What has changed is that a recurrence will now name its own
+cause in the job's output. (Later: as of run 48057278539 on 2026-12-08, the step had also
+passed in 48014953942, 48053726547 and 48057278539; in 48049307889 it did not run, because
+the step before it failed, entry 27.)
+
+**26. The rolling restart on Kubernetes passed while producers waited 73 seconds.**
+The `kubernetes` job (`scripts/ci-k8s-rolling.sh`) replaces the three pods of the
+StatefulSet on a single-node kind cluster, one at a time and each only after the
+previous one passes `/readyz`, while `rl-smoke rolling` (`matrix/smoke/main.go`)
+produces at 100 records/s with `acks=all` and consumes in a group. It passes when every
+acknowledged record is in the log exactly once. (This entry was written after the job's
+first four runs; every later run is listed in the README's footnote 25.) It had run four
+times and passed four times, 0 lost and 0 duplicates each time (`reports/kubernetes-rolling-ci*.json`). In
+its first run (47996516515 at `dcd4420`) the acknowledgements per 10 seconds were
+`[999, 999, 834, 0, 0, 0, 0, 0, 0, 0, 7770]`, and `longest_gap_between_acks_ms` was
+73,211 (`reports/kubernetes-rolling-ci-47996516515.json`).
+
+Was that the brokers or the way the client counts? The client sends on a ticker with
+asynchronous `Produce` calls and stamps each record when its acknowledgement callback
+runs, so a gap in the buckets is a gap in acknowledgements, not in sending:
+`records_sent` is 10,602, about 106 s of ticks, so it kept sending through the gap, and
+the 7,770 in the last bucket is the backlog being acknowledged once things moved again.
+Two observations say the brokers were the ones stalled. First, the client's own watch
+loop only stops once every broker answers `/readyz`; its `produce_seconds` was 107 where
+the other runs' were 53 to 60, while `/metrics` answered throughout (`polls_unreachable`
+is 1 per broker). Second, and independent of the client, Kubernetes said so: in the
+job's log (job 147248580782), `kubectl rollout status` printed "Waiting for 3 pods to be
+ready..." at 05:46:41, as the third pod was being replaced (the client's last
+acknowledgement before the gap came a second or two before that pod's new process
+started), and "Waiting for 2 pods" only at 05:47:50. For about 70 s no pod passed
+`/readyz`. Which of its reasons applied (a group with no known leader, a failed group, a
+leader that had not committed its first entry, or a snapshot that timed out) was not
+recorded. In the three later runs the longest gaps were 37,
+50 and 1,812 ms and `rollout status` never waited for more than one pod.
+
+What could not be concluded at the time: why. The pods' logs were only printed when the
+job failed, and this run passed. The broker code is the same in all four runs (`git diff
+dcd4420 420a2a7` is empty for `internal`, `cmd`, `deploy`, `Dockerfile` and
+`matrix/smoke`), so it was not a code change. The third pod followed the second about 4 s
+later both in the stalled run and in run 48009512786 (longest gap 1,812 ms), against about
+11 and 12 s in the other two, so the pace was not the whole story. Two hypotheses were
+written down untested: the cluster DNS answering with a replaced pod's old IP, and a peer
+link (`internal/server/peers.go`, `peerSend`) noticing a dead connection only when a write
+to it fails. What follows found the second at work in nearly every run, ruled out the
+first, and fixed it; how far that explains the 73 s itself is said at the end.
+
+*Making the run explain itself* (`99a2d9e`, no change in behaviour). The brokers log every
+peer link that comes up (with the IP the name resolved to) and goes down (with the error,
+the bytes written and the time since the last good write). `rl-smoke rolling` prints, every
+second, each broker's `/readyz` reason and what the cluster DNS answers for its name. The
+CI script keeps every pod's log whether the job passes or not (streamed, since a replaced
+pod's log is deleted with it), and once a second reads the peer-port sockets of every
+broker from inside its pod's network namespace with `ss`. A manual workflow,
+`k8s-stall.yml`, repeats the rolling restart on a fresh StatefulSet N times in one job.
+(`workflow_dispatch` only works for a file on the default branch, so the runs were
+started by a push trigger that exists only on a scratch branch.)
+
+*What the unfixed build showed* (run 48017438462, 7 repetitions,
+`reports/kubernetes-stall-before-48017438462.json`): none went over the bound (longest
+gaps 0.1 to 5.0 s), but in 6 of the 7 a node kept an outgoing link 8 to 34 s after the
+far end had closed it (`evidence.reps_with_a_link_kept_over_1s_after_its_peer_closed`,
+`evidence.reps[*].stale_links`). Repetition 1 shows the whole sequence (UTC):
+ringlog-1 (node 2) exits at 08:15:41.876; at 42.015 node 3's link to its old IP
+10.244.0.10 is in CLOSE-WAIT, so the FIN arrived and nothing read it; from 44 s the
+socket's Send-Q climbs to 82,514 bytes (`evidence.reps[0].stale_links[0].max_send_q`) while the retransmission timer backs off: nothing
+acknowledged, nothing refused, the old IP is a black hole once the pod's network
+namespace is gone; at 57.102 a write has blocked for 5 s and the link goes down with
+`i/o timeout`; 0.2 s later node 3 resolves the name again and connects to the new pod at
+10.244.0.13 at once. Every other kept link ended the same way, with 69 to 106 KB unsent.
+A second run of the unfixed build (48019640942, 8 repetitions,
+`reports/kubernetes-stall-before-48019640942.json`) kept such a link in all 8, for 8 to
+67 s, and its rollout waited up to 68 s for a replaced pod to be ready
+(`evidence.reps[*].seconds_between_replacements`, `evidence.longest_seconds_between_replacements`).
+DNS was ruled out: the client saw "no such host" while no pod existed and the new IP
+within about a second of the pod running, and kind's CoreDNS does not cache
+`cluster.local` answers (the captured Corefile: `cache 30 { disable success cluster.local;
+disable denial cluster.local }`).
+
+Why repetition 1 did not stall, and how run 47996516515 did. In repetition 1 node 3 had
+just won three groups when node 2 left, so it wrote heartbeats into the dead link ten
+times a second and filled the buffer in 13 s; meanwhile the new node 2 was not ready
+(`__consumer_offsets-1 has no known leader`: its leader was node 3, which could not reach
+it), so the rollout waited until the link had been replaced. When the node holding the dead
+link leads nothing, nothing depends on that link: the new node hears from the leader and is
+ready in seconds, the rollout takes the third pod, and of the two survivors one cannot
+reach the other, so no pre-vote completes. The dead link then fills only with votes, a few
+hundred bytes a second, and lasts about a minute. That is the stalled run's shape: the
+third pod 4 s after the second, every pod unready, 70 s. This last step is inferred: the
+stalled run kept no logs, and the instrumented unfixed build did not stall in 15
+repetitions (runs 48017438462 and 48019640942).
+
+*Reproduced on the laptop.* `TestRollingRestartWhenReplacedPeersVanish`
+(`internal/server/peers_test.go`) replays the rollout with three in-process brokers and a
+TCP proxy on every link; stopping a node makes its links vanish like a deleted pod's IP:
+a FIN, resets for 300 ms, then silence ("pod-deleted"), or silence alone. After each stop
+the other two must elect and acknowledge a record, after each start all three must be
+ready, each within 8 s (40 election timeouts of the test cluster). Against the old
+transport the "silence" case failed 5 of 5 runs and "pod-deleted" 4 of 8: three times at
+the third stop, the two survivors never electing, and once at the second. (The message of
+`38fbe41` says "always" at the third stop; one of the four was not.) Two unit tests fail
+10 of 10 on the old code: an idle link must redial when its peer closes it, and when its
+peer goes silent.
+
+*The fix* (`38fbe41`, `peers.go` only; the core and the simulator are untouched and their
+golden hashes unchanged). The receiver pings the sender with one byte every quarter of an
+election timeout (`pingPeer`), and the sender reads its link (`watchLink`): a close or reset
+ends the link at once, and, from a peer that has pinged, one election timeout of silence
+does; then it redials without waiting for something to send. A node of the previous
+version neither pings nor reads, and keeps working with a new one (DESIGN 10). With the
+fix the laptop test passed 13 of 13 runs.
+
+*After* (run 48020001555, the fixed build `38fbe41`, 8 repetitions,
+`reports/kubernetes-stall-after-48020001555.json`): no link was kept past its peer's
+close (`evidence.reps_with_a_link_kept_over_1s_after_its_peer_closed` 0, against 14 of
+15 before), no record lost or duplicated, and the rollout no longer waits on a dead link:
+every pod was deleted 3.7 to 4.7 s after the one before
+(`evidence.reps[*].seconds_between_replacements`; before, 10 of 30 such steps took 10 s
+or more, up to 68.3 s). One number got worse: the longest gap was 10.2 s (repetition 1;
+the others 0.1 to 6.5 s), against 5.3 s before. Its `broker_events_around_gap`:
+ringlog-1, which led all three `rl-rolling` partitions, exited at 08:32:23.84, and
+node 3 had won all three by 25.43; ringlog-0 was replaced at 27.83
+(`replacements_in_gap` 2) but led none of them, and no `rl-rolling` election follows. So
+it was one leader loss, and a client that stayed stuck 8.7 s after every partition had a
+leader. Why, is inferred: the last moment DNS still gave ringlog-1's old address was
+24.008, 10.07 s before acks resumed at 34.08, and franz-go v1.22.3 gives up a dial after
+10 s (`dialTimeout: 10 * time.Second` in its `pkg/kgo/config.go`; rl-smoke keeps the
+default); node 3's own dial to that address at about 24.05 failed with `i/o timeout`, so
+the address was a black hole by then. The client logs no dials, so this is a match of
+timings, not an observation. Nothing in it depends on the fix: the unfixed build is as
+exposed to a client dial into a dead address, and 1 of 16 fixed repetitions against 0 of
+15 unfixed says little either way. (The message of `b1ebefc` calls this gap two leader
+losses; it was one.) No link went down for lack of pings (`no ping from the peer` appears
+in none of the logs), so the new idle limit did not cause it.
+
+A second run of the fixed build, made after the bound below was set (run 48045460715,
+8 repetitions, `reports/kubernetes-stall-after-48045460715.json`, broker unchanged since
+`38fbe41`): 0 links kept, 0 lost, 0 duplicates, longest gaps 1.3 to 4.2 s, each holding
+one replacement (`replacements_in_gap` 1). One step took 16.8 s; its pod sat 8 s in
+Pending and 13.7 s passed before its container ran (`pods-watch.txt`), and it was ready
+1.7 s after that, so that wait was Kubernetes starting a container, not the broker.
+Over both runs: 16 repetitions, 0 over the bound, longest gap 10.2 s.
+
+*The bound.* The client now fails a run whose longest gap between acknowledgements,
+counted to the end of producing, exceeds `-max-gap`; the Job sets 20 s. One leader loss
+costs the client at most about 11 s: up to 2 s before a follower stands (the election
+timeout is drawn between 1 and 2 s), up to 2 s more for one split vote, up to 1 s for a
+link to a replaced peer to be noticed and redialled, and up to 5 s before franz-go
+refreshes metadata (`MetadataMinAge`) plus about 1 s of retry backoff; a 10 s dial into a
+dead address fits inside that (repetition 1 above, 10.2 s, used nearly all of it). Most
+rollout steps take about 4 s, before the fix and after it, so the next replacement can
+come before the client is back; if that pod leads the partitions too, a second loss lands
+in the same gap and adds the time between the two: at most 4.7 s in 31 of the 32 steps
+seen after the fix, so 15.7 s, and 20 s leaves a quarter on top for a 2-CPU runner. That
+chain is derived, not observed; a step longer than the client's recovery cannot chain at
+all. (The first version of this bound, 15 s, budgeted one loss, which a 10 s dial leaves
+almost no room in.) A pod's restart time is deliberately not in it: the readiness gate is
+there so that two nodes serve throughout, and a gap that contains a restart is the failure
+the bound is meant to catch. What it does not cover: a step between about 5 and 11 s that
+still lands inside the first loss's gap (up to about 22 s in theory), and a third loss in
+the same gap, which needs every partition to have moved twice onto the next pod to be
+replaced (about 20.4 s). Neither has happened in the 16 repetitions so far. That the
+check fails a run was tried on the laptop only: `scripts/rolling-local.sh` with
+`-max-gap=200ms` added exits 1 with "no record was acknowledged for 4358 ms, longer than
+the bound of 200 ms"; no CI run has gone over 20 s.
+
+What remains open: the 73 s stall itself was never reproduced on Kubernetes, before or
+after (0 of 15 unfixed repetitions went over 20 s, nor over 15 s), so its last step rests
+on the mechanism observed in the other runs and on the laptop test; the Kubernetes
+bound is a tripwire for that shape, and the laptop test is what fails without the fix.
+The readiness gate still does not check that every peer can reach a restarted node;
+with the fix a link to it is replaced within about a second, which makes that window
+small, not empty.
+
+**27. The version sweep failed against real Kafka once in CI, again because the harness raced the broker.**
+CI run 48049307889 (commit e0cdf09) failed on the Kafka leg, with Ringlog clean: `kafka
+(version sweep) CreateTopics v6 fail independent reader sees -1 partitions (<nil>)`, so
+83 of 84 pairs. -1 with no error is how `ref.partitions` reports a topic that Metadata
+says does not exist. The sweep step had franz-go create a 2-partition topic at
+CreateTopics v6 and then, a single time, asked the harness's own reader for it.
+
+Like entry 23, a success from CreateTopics promises less than the test assumed. Kafka
+4.4.0's broker forwards CreateTopics to the controller (`KafkaApis.scala`, line 190), and
+`QuorumController` answers once the record is committed to the metadata log (the write
+event waits in `deferredEventQueue`, lines 862 and 1000). The broker's metadata cache is
+fed by a separate listener that applies the same record a moment later, and a Metadata
+request in between is told the topic does not exist. This one did reproduce on the
+laptop, though only after the fix: in the first of two sweeps against Kafka with it,
+the reader saw `rl-sweep-...-CreateTopics-v5` only on its second poll, one 100 ms wait
+after the first; the old single read would have failed there. That is 1 of 10 creations
+on the laptop. In CI it was 1 failure in the 15 `ci` runs whose logs show a Kafka-leg
+sweep result (the two others are 46766076666, whose CI did not run the sweep yet, and
+47573080112, cancelled before its Kafka-leg sweep finished). Each of the 15 created five topics
+this way (CreateTopics v3 to v7, the range Ringlog advertises), so 1 in 75 creations.
+Kafka's own log from the CI run was not examined, so that failure is matched to this
+cause by its shape, not observed directly.
+
+The fix makes the reader wait for the topic, with a bound, and nothing else.
+`ref.waitCreated` polls every 100 ms while the topic is absent, for at most 15 s
+(`createdVisibleWithin`), and fails with "still does not see the topic" if it never
+appears. The bound is the same for both legs, so Ringlog is not given more room than
+Kafka. Only absence is retried: a topic visible with the wrong partition count, or a
+read that errors, fails on the spot, so the wait cannot turn a broker that creates the
+wrong topic into a pass. A wait that took more than one poll is printed, so CI logs
+will show how often Kafka needs it. `TestCreatedTopicCheck` (`matrix/runner/created_test.go`)
+is the checker's negative control: a topic that never appears fails after the bound, a
+wrong count fails on the poll that sees it, and a failing read or a cancelled context
+fails too. Planting either bug in `pollCreated` (a pass at the deadline, or a retry on a
+wrong count) makes that test fail.
+
+The same single read was in the matrix's `topic-create` cell (`cells.go`), which
+checks a topic each client created, and it now uses the same wait. It never failed in
+CI, probably because the client's second create (which must fail with
+TOPIC_ALREADY_EXISTS) gives the broker time to catch up first. The other sweep steps and
+cells either create topics through `ref.createTopic`, which already waits until the
+topic is writable (entry 23), or already poll (the DeleteTopics step and `topic-delete`
+cell). The benchmark and the `kafka-dump-log` check create topics and then produce with
+clients that retry an unknown topic, so they do not have this race.
+
+**28. Refreshing the evidence after the peer-link fix: one client crash, and what it was.**
+An independent audit of `e0cdf09` re-ran everything it could from a fresh clone and
+reproduced it, but pointed out that the reports of real processes (the client matrix,
+the failover cells and the hard-kill test, the local rolling restart, the quickstart,
+and every CI report) had all been made before `38fbe41` changed the peer transport. They
+were made again at `7f23655`: the CI reports by workflow run 48057278539 (every job
+green), and the laptop ones from a fresh clone of that commit, with the options the
+earlier reports record. The benchmark was not re-run: the laptop was busy, and a single
+node never opens a peer link (the README says what else changed since it was measured).
+The core, codec, storage and simulator reports were not re-run either; none of them runs
+`internal/server/peers.go`.
+
+The Kafka leg of the matrix passed every cell. The Ringlog leg failed one:
+`ringlog kafka-python fetch-latest fail 6.1s driver failed (exit status 0xc0000409)`.
+The driver's last output was a traceback ending in kafka-python's own
+`kafka/cluster.py`, line 103, `close`, at `self._wakeup.notify()`, with Windows'
+"An operation was attempted on something that is not a socket", followed by
+`Fatal Python error: _enter_buffered_busy: could not acquire lock for <_io.BufferedWriter
+name='<stderr>'> at interpreter shutdown, possibly due to daemon threads`. 0xc0000409 is
+the status of a process that aborted itself. So the client process died while closing,
+inside the library's wakeup socket and the interpreter's shutdown, and the harness
+counts a driver that does not exit cleanly as a failed cell; whether the records had
+been read before the crash is not recorded.
+
+To see whether the broker had a part in it, the same cell was run on its own, against
+the same build on the same laptop, into a scratch report that was not committed: 20 of
+20 passed against Ringlog and 10 of 10 against Kafka. Counting the two full legs as
+well, that cell failed once in 22 runs against Ringlog at this commit and never in 11
+against Kafka. The crash was in the client's own teardown (interpreter shutdown, and the
+socket by which the client wakes its own event loop, not one to a broker), so it is
+classed as the client's; that is an inference, not a reproduction. The whole Ringlog
+leg was then run again, every one of its 99 cells passed, and that second run is what
+`reports/matrix.json` holds; the README's footnote 1 says the leg was run twice.
+Nothing in the harness was changed to make the cell pass.
+
+The three-process run (`scripts/cluster.sh`, 30 hard kills as before) passed: 30 kills,
+43,958 records acknowledged, 0 lost, 0 duplicates, and the six failover cells passed
+(`reports/matrix.json`, `legs.ringlog.extras.chaos`; it was 43,954 at the earlier
+commit). The rehearsed rolling restart (`scripts/rolling-local.sh`) passed: 2,821
+acknowledged, 0 lost, 0 duplicates, longest gap between acknowledgements 923 ms
+(`reports/rolling-local.json`; earlier 2,509 and 3,916 ms).
+
+The quickstart from the clean clone failed on its first attempt, three seconds in, at its
+first Kafka command: `kafka-topics.bat` stopped with "The input line is too long", the
+limit of Windows' command interpreter, which Kafka's launcher reaches when it builds a
+class path from 110 jar files under a long directory. Run on its own, the launcher fails
+the same way from `$RINGLOG_DATA/kafka_2.13-4.4.0` and works from a copy of the same
+Kafka 4.4.0 at a shorter path. `scripts/quickstart.sh` has
+`QUICKSTART_KAFKA_HOME` for exactly this; with it set to the shorter copy, all 14
+commands succeeded in 24 s (`reports/quickstart.json`; earlier 39 s at `2d4252c`). No
+Ringlog command was involved in the failure, and on Linux in CI the commands run as
+written (`reports/quickstart-ci.json`).
