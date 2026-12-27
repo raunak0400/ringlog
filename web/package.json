@@ -1,0 +1,14 @@
+{
+  "name": "ringlog-demo",
+  "private": true,
+  "description": "Build-time dependencies of the demo page. The page loads app/motion.js, bundled from these by `npm run build:motion`.",
+  "scripts": {
+    "build:motion": "esbuild tools/motion-entry.js --bundle --minify --format=esm --legal-comments=none --banner:js=\"/* Motion (MIT, motion.dev): animate, inView, stagger. Built by npm run build:motion. */\" --outfile=app/motion.js"
+  },
+  "dependencies": {
+    "motion": "^15.0.3"
+  },
+  "devDependencies": {
+    "esbuild-wasm": "^0.28.2"
+  }
+}
