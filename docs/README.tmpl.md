@@ -65,7 +65,7 @@ requires the same hash and verdict (`reports/web-e2e.json`).
 
 ## Quickstart (about a minute)
 
-Needs Go 1.27.4 or newer (the version in `go.mod`). Nothing else: the broker has no dependencies outside the standard
+Needs Go 1.27.5 or newer (the version in `go.mod`). Nothing else: the broker has no dependencies outside the standard
 library.
 
 <!-- quickstart: terminal -->
