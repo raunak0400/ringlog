@@ -6,7 +6,7 @@
 # manager, running as the unprivileged user 65532. Health checks therefore use the
 # binary itself (ringlog probe).
 
-FROM golang:1.27.4-bookworm AS build
+FROM golang:1.27.5-bookworm AS build
 WORKDIR /src
 COPY go.mod ./
 COPY cmd ./cmd
@@ -16,7 +16,7 @@ ARG VERSION=dev
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/ringlog ./cmd/ringlog \
  && mkdir -p /out/data && chown 65532:65532 /out/data
 
-FROM golang:1.27.4-bookworm AS smoke-build
+FROM golang:1.27.5-bookworm AS smoke-build
 WORKDIR /src/matrix
 COPY matrix/go.mod matrix/go.sum ./
 RUN go mod download
