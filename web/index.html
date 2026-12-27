@@ -5,14 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Ringlog: break a Raft cluster in your browser</title>
 <meta name="description" content="Ringlog is a message broker in Go that speaks the core of Kafka's wire protocol (produce, fetch, consumer groups, topic admin). This page runs its deterministic cluster simulator, compiled to WebAssembly: crash brokers, cut the network, plant a bug and watch the checker catch it.">
-<meta name="theme-color" content="#f3ece0" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#15100c" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#eef2f9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0b2144" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="app/icon.svg" type="image/svg+xml">
 <!-- Fonts are optional: every family has a local fallback, and the page reads the
      same without them. -->
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght,SOFT,WONK@0,9..144,300..700,0..100,0..1;1,9..144,300..700,0..100,0..1&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
 <link rel="stylesheet" href="app/style.css">
 <link rel="modulepreload" href="app/main.js">
 </head>
@@ -20,26 +20,27 @@
 <header class="top">
   <a class="brand" href="./" aria-label="Ringlog, start again">
     <svg viewBox="0 0 40 40" aria-hidden="true">
-      <circle cx="20" cy="20" r="18.5" fill="var(--bark)"/>
-      <circle cx="20" cy="20" r="15.5" fill="var(--sapwood)"/>
-      <circle cx="20.6" cy="19.6" r="12.5" fill="var(--heart)"/>
-      <circle cx="20.6" cy="19.6" r="9.5" fill="none" stroke="var(--sapwood)" stroke-opacity=".5"/>
-      <circle cx="21" cy="19.3" r="6.2" fill="none" stroke="var(--sapwood)" stroke-opacity=".5"/>
-      <circle cx="21.2" cy="19" r="2.8" fill="var(--sap)"/>
+      <circle cx="20" cy="20" r="19" fill="var(--bark)"/>
+      <circle cx="20" cy="20" r="15.5" fill="none" stroke="var(--sap)" stroke-width="3" stroke-dasharray="1.2 2.86"/>
+      <circle cx="20" cy="20" r="10" fill="var(--heart)"/>
+      <circle cx="20" cy="20" r="6" fill="none" stroke="var(--sapwood)" stroke-opacity=".7"/>
+      <circle cx="20" cy="20" r="2" fill="var(--bark)"/>
     </svg>
-    <h1>Heart<em>wood</em></h1>
+    <span>Ringlog</span>
   </a>
-  <p class="tagline">A broker in Go that speaks Kafka's protocol for produce, fetch, groups and topic admin. Below, its real cluster simulator runs in your browser: <b>break it</b> and see if the checker can be fooled.</p>
-  <span class="spacer"></span>
   <nav>
-    <a class="chipbtn" href="#about"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor"/><path d="M8 7v4M8 5v.01" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg><span>What is this</span></a>
+    <a class="chipbtn" href="#about"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor"/><path d="M8 7v4M8 5v.01" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg><span>How it works</span></a>
     <a class="chipbtn" href="https://github.com/raunak0400/ringlog"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 .2a8 8 0 0 0-2.5 15.6c.4 0 .5-.2.5-.4v-1.5c-2.2.5-2.7-1-2.7-1-.4-.9-.9-1.2-.9-1.2-.7-.5.1-.5.1-.5.8.1 1.2.8 1.2.8.7 1.3 1.9.9 2.3.7.1-.5.3-.9.5-1.1-1.8-.2-3.6-.9-3.6-4 0-.9.3-1.6.8-2.1-.1-.2-.4-1 .1-2.1 0 0 .7-.2 2.2.8a7.4 7.4 0 0 1 4 0c1.5-1 2.2-.8 2.2-.8.4 1.1.2 1.9.1 2.1.5.6.8 1.3.8 2.1 0 3.1-1.9 3.8-3.6 4 .3.3.6.8.6 1.5v2.2c0 .2.1.5.6.4A8 8 0 0 0 8 .2"/></svg><span>Source</span></a>
     <button class="chipbtn" id="theme" type="button" aria-label="Switch light or dark"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13Zm0 1.2v10.6a5.3 5.3 0 0 1 0-10.6Z"/></svg><span id="themeLabel">Theme</span></button>
   </nav>
 </header>
 
+<section class="hero">
+  <h1>Try to make it lose a record.</h1>
+  <p>Ringlog is a message broker written in Go that speaks Kafka's protocol. This is its real cluster simulator, running in your browser. Crash brokers, cut the network or plant a bug, then ask the checker for a verdict.</p>
+</section>
+
 <section class="scenarios" aria-label="Guided scenarios">
-  <div class="lead" aria-hidden="true">Try one</div>
   <!-- filled from app/scenarios.js -->
 </section>
 
@@ -50,12 +51,14 @@
       <div id="hits"></div>
       <div class="hud tl">
         <div class="runid" id="runid"></div>
-        <div class="legend" id="legend">
-          <span><i style="background:var(--heart)"></i>dark core and rings: committed records</span>
-          <span><i style="background:var(--sap);opacity:.6"></i>amber band: written, not yet committed</span>
-          <span><i style="background:var(--sap)"></i>replication <i style="background:var(--ember);margin-left:6px"></i>votes <i style="background:var(--leaf);margin-left:6px"></i>clients</span>
-          <span>clients: <b>P</b> producer <b>F</b> fetcher <b>C</b> committer <b>H</b> hunter</span>
       </div>
+      <div class="hud bl">
+        <div class="legend" id="legend">
+          <span><i style="background:var(--heart)"></i>blue core and rings: committed records</span>
+          <span><i style="background:var(--flight)"></i>amber band: written, not yet committed</span>
+          <span><i style="background:var(--flight)"></i>replication <i style="background:var(--ember);margin-left:6px"></i>votes <i style="background:var(--leaf);margin-left:6px"></i>clients</span>
+          <span>clients: <b>P</b> producer <b>F</b> fetcher <b>C</b> committer <b>H</b> hunter</span>
+        </div>
       </div>
       <div class="hud tr focus">
         <label class="sr" for="focus">Raft group shown</label>
@@ -68,7 +71,7 @@
       <div class="loader" id="loader">
         <div>
           <svg id="loadrings" viewBox="0 0 240 240" aria-hidden="true"></svg>
-          <div class="ltext" id="ltext" role="status" aria-live="polite"><b>Growing the simulator</b><br>fetching the WebAssembly build</div>
+          <div class="ltext" id="ltext" role="status" aria-live="polite"><b>Loading the simulator</b><br>fetching the WebAssembly build</div>
         </div>
       </div>
     </div>
@@ -82,7 +85,7 @@
       <div class="tl-wrap" id="tlwrap"><canvas id="timeline" aria-label="Timeline: faults, elections and invariant flags"></canvas><div class="tl-tip" id="tltip"></div></div>
       <div class="judge">
         <button class="btn-judge" id="judge" type="button">Finish and judge</button>
-        <div class="hashline"><span>hash</span><code id="hash" title="Running FNV-1a hash over every event and output">----------------</code><button id="copy" type="button">copy link</button><button id="dl" type="button" title="Download the input log and a scenario for cmd/simreplay">export</button></div>
+        <div class="hashline"><span>Run hash</span><code id="hash" title="Running FNV-1a hash over every event and output">----------------</code><button id="copy" type="button">Copy link</button><button id="dl" type="button" title="Download the input log and a scenario for cmd/simreplay">Export</button></div>
       </div>
     </section>
   </div>
@@ -92,25 +95,25 @@
     <section class="card breakit" aria-labelledby="bk">
       <h2 id="bk">Break it</h2>
       <div class="plantsel">
-        <label class="field">plant a bug in the broker
+        <label class="field">Plant a bug in the broker
           <select id="plant"></select>
         </label>
         <button class="sbtn go" id="newrun" type="button" title="Start a fresh run with this seed, profile and bug">New run</button>
       </div>
       <div class="plantwhat" id="plantwhat"></div>
       <div class="row">
-        <label class="field" style="flex:1">seed <input type="text" id="seed" inputmode="numeric" autocomplete="off" spellcheck="false"></label>
-        <label class="field" style="flex:2">cluster <select id="profile"></select></label>
+        <label class="field" style="flex:1">Seed <input type="text" id="seed" inputmode="numeric" autocomplete="off" spellcheck="false"></label>
+        <label class="field" style="flex:2">Cluster <select id="profile"></select></label>
       </div>
       <div class="net" role="group" aria-label="Network">
-        <label class="slider">loss <output id="dropv">0%</output><input type="range" id="drop" min="0" max="30" step="1" value="0"></label>
-        <label class="slider">duplicates <output id="dupv">0%</output><input type="range" id="dup" min="0" max="30" step="1" value="0"></label>
-        <label class="slider">max delay <output id="delayv">5 ms</output><input type="range" id="delay" min="1" max="100" step="1" value="5"></label>
+        <label class="slider">Message loss <output id="dropv">0%</output><input type="range" id="drop" min="0" max="30" step="1" value="0"></label>
+        <label class="slider">Duplicates <output id="dupv">0%</output><input type="range" id="dup" min="0" max="30" step="1" value="0"></label>
+        <label class="slider">Max delay <output id="delayv">5 ms</output><input type="range" id="delay" min="1" max="100" step="1" value="5"></label>
       </div>
       <div class="split" role="group" aria-label="Split the cluster">
-        <span class="field" style="display:inline">cut off</span>
+        <span class="field">Cut off nodes</span>
         <span id="splitnodes" class="split"></span>
-        <label class="check"><input type="checkbox" id="oneway"> one way</label>
+        <label class="check"><input type="checkbox" id="oneway"> one way only</label>
         <button class="sbtn warn" id="cut" type="button">Cut</button>
         <button class="sbtn" id="heal" type="button">Mend all links</button>
       </div>
@@ -137,12 +140,12 @@
 </main>
 
 <section class="about" id="about">
-  <div>
-    <h2>What you are <em>looking at</em></h2>
+  <div class="story">
+    <h2>What you are looking at</h2>
     <p><b>Ringlog</b> is a message broker written from scratch in Go that speaks Kafka's wire protocol: unmodified Kafka clients and Apache Kafka's own command-line tools talk to it. It serves 22 of Kafka's APIs (produce, fetch, classic consumer groups, topic administration); no transactions, no fetch sessions. Every partition and the cluster's metadata are replicated with Raft, and a produce with <code>acks=all</code> is answered only once a quorum holds it durably.</p>
     <p>Its core is a deterministic state machine: no clocks, sockets, goroutines or map-order dependence. That is what lets a <b>simulator</b> run whole clusters, simulated clients and simulated disks under injected faults, from one seed, and a <b>checker</b> judge every run against seven invariants, plus an eighth that flags a node failing one of its own internal checks (the one that catches the planted <code>no-term-check</code> bug most often). This page runs that same simulator code, compiled to <b>WebAssembly</b>, in a Web Worker. Nothing here is a recording or a mock: every ring, message and verdict comes from the simulator as you drive it.</p>
     <p>A run is a pure function of its seed, cluster profile, planted bug and the inputs you give it. The link this page makes carries all four, and the hash it shows is the same one the native Go build computes for the same inputs (<code>cmd/simreplay</code>); the page's own end-to-end test replays its runs natively and requires identical hashes and verdicts.</p>
-    <p><b>How it was built.</b> Ringlog was built by its owner directing AI coding agents (Anthropic's Claude, through Claude Code; the commits say so); the code was not typed by hand. What stands behind it is outside verification: real Kafka clients, Kafka's own tools, recorded traffic, and checkers that are each shown catching a deliberately broken variant, like the bugs you can plant here.</p>
+    <p><b>How it was built.</b> Ringlog was built by its owner directing AI coding agents (Anthropic's Claude, through Claude Code); the code was not typed by hand. What stands behind it is outside verification: real Kafka clients, Kafka's own tools, recorded traffic, and checkers that are each shown catching a deliberately broken variant, like the bugs you can plant here.</p>
     <div class="links">
       <a class="chipbtn" href="https://github.com/raunak0400/ringlog#readme">README</a>
       <a class="chipbtn" href="https://github.com/raunak0400/ringlog/blob/main/docs/DESIGN.md#9-simulator-and-checker-milestone-3-browser-build-milestone-5">Design: the simulator</a>
@@ -150,9 +153,12 @@
       <a class="chipbtn" href="lab.html">Plain test page</a>
     </div>
   </div>
-  <div class="facts" id="facts" aria-label="Results from the repository's reports"></div>
+  <div class="proof">
+    <h2>Every figure comes from a file in the repository</h2>
+    <div class="facts" id="facts" aria-label="Results from the repository's reports"></div>
+  </div>
 </section>
-<footer class="foot">Numbers above are read from the repository's <code>reports/*.json</code> when the site is built; each names its source. MIT licence.</footer>
+<footer class="foot">Figures are read from <code>reports/*.json</code> when the site is built. MIT licence.</footer>
 
 <script src="app/boot.js"></script>
 <script type="module" src="app/main.js"></script>

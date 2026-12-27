@@ -7,6 +7,7 @@ import { Timeline } from "./timeline.js";
 import { LogView, Feed, Ops } from "./panels.js";
 import { renderVerdict, INVARIANTS } from "./verdict.js";
 import { SCENARIOS } from "./scenarios.js";
+import { arrive, revealFacts, landVerdict } from "./fx.js";
 import { runURL, readFragment, toScenario } from "./share.js";
 
 const $ = (id) => document.getElementById(id);
@@ -69,6 +70,7 @@ function loaderText(html) { $("ltext").innerHTML = html; }
 async function boot() {
   buildSpeeds();
   buildScenarioCards();
+  arrive();
   wireControls();
   app.engine = new Engine();
   app.engine.onfatal = (e) => fail(e);
@@ -89,6 +91,7 @@ async function boot() {
   const [facts, manifest] = await Promise.all([getJSON("facts.json"), getJSON("dist/manifest.json")]);
   app.facts = facts;
   renderFacts();
+  revealFacts();
   const total = (manifest && manifest.wasm_bytes) || (facts && facts.facts.wasm_bytes.value) || 0;
   let loaded;
   try {
@@ -243,7 +246,7 @@ function apply(st, fx = true) {
   for (const e of evs) {
     if (e.kind === "elected") {
       timeline.add({ t: st.now_ms, kind: "elect", label: `node ${e.node} elected leader of ${e.group}, term ${e.term}`, event: st.events });
-      toast(`Node ${e.node} elected leader of ${e.group} · term ${e.term}`);
+      toast(`Node ${e.node} elected leader of ${e.group}, term ${e.term}`);
     }
   }
   $("vtime").textContent = `${fmt(Math.round(st.now_ms))} ms`;
@@ -403,7 +406,7 @@ function buildScenarioCards() {
     b.type = "button";
     b.className = "scn" + (s.bug ? " bug" : "");
     b.dataset.scn = s.id;
-    b.innerHTML = `<i>${i + 1}</i><b>${esc(s.title)}</b><span>${esc(s.teaser)}</span>
+    b.innerHTML = `<i aria-hidden="true"></i><b>${esc(s.title)}</b><span>${esc(s.teaser)}</span>
       <em class="tag${s.bug ? "" : " ok"}">${s.bug ? "planted bug: " + esc(s.plant) : "no bug: should pass"}</em>`;
     b.addEventListener("click", () => playScenario(s));
     box.appendChild(b);
@@ -445,7 +448,7 @@ function setCaption(html, sc = app.scenario) {
     sc = null;
   }
   const dots = sc ? `<div class="steps" aria-hidden="true">${sc.def.steps.map((_, i) => `<i class="${i < sc.step ? "done" : ""}"></i>`).join("")}</div>` : "";
-  el.innerHTML = `<span class="badge">${sc ? esc(sc.def.title.split(":")[0]) : "how to play"}</span><div><p>${html}</p>${dots}</div>`;
+  el.innerHTML = `<span class="badge">${sc ? esc(sc.def.title.split(":")[0]) : "How to play"}</span><div><p>${html}</p>${dots}</div>`;
   el.classList.remove("fresh"); void el.offsetWidth; el.classList.add("fresh");
 }
 
@@ -482,6 +485,7 @@ function showVerdict(v) {
   } else {
     scene.celebrate();
   }
+  landVerdict($("verdict").querySelector(".vcard"));
   $("verdict").querySelector("[data-close]")?.focus({ preventScroll: true });
 }
 function groupBroken(v) {
@@ -570,7 +574,7 @@ function openMenu(id, byKey = false) {
   m.setAttribute("aria-label", `Node ${id}`);
   const done = app.run.finished;
   m.innerHTML = `<button class="close" type="button" aria-label="Close">×</button>
-    <h3>Node ${id}</h3><div class="sub">${n.up ? `${g ? `${g.role} of ${esc(app.focus)}, term ${g.term}` : "starting"} · incarnation ${n.incarnation}` : "down"}</div>
+    <h3>Node ${id}</h3><div class="sub">${n.up ? `${g ? `${g.role} of ${esc(app.focus)}, term ${g.term}` : "starting"}, incarnation ${n.incarnation}` : "down"}</div>
     ${done ? `<div class="sub">This run has been judged; start a new run to change it.</div>` : n.up ? `
     <div class="grp"><span>Pull the plug</span><div class="btns">
       <button class="sbtn warn" data-crash="power" title="Its disk keeps what was synced and an arbitrary part of the rest">Power cut</button>
@@ -658,7 +662,7 @@ function renderRunId(flags) {
   if (flags !== undefined) app.run.flagsTotal = flags;
   const r = app.run;
   $("runid").innerHTML = `<span class="pill${r.plant ? " bug" : ""}"><span class="dot"></span>${r.plant ? "bug planted: " + esc(r.plant) : "no bug planted"}</span>
-    <span class="pill">seed ${esc(r.seed)} · ${esc(r.profile)}</span>
+    <span class="pill">seed ${esc(r.seed)}, ${esc(r.profile)}</span>
     ${r.flagsTotal ? `<span class="pill bug">⚑ ${fmt(r.flagsTotal)} invariant flag${r.flagsTotal === 1 ? "" : "s"}</span>` : ""}`;
 }
 let netBusy = false;

@@ -84,7 +84,7 @@ export class Timeline {
         ctx.fillStyle = col.ember;
         ctx.beginPath(); ctx.moveTo(x, 2); ctx.lineTo(x + 4.5, 7.5); ctx.lineTo(x, 13); ctx.lineTo(x - 4.5, 7.5); ctx.closePath(); ctx.fill();
       } else if (m.kind === "elect") {
-        ctx.beginPath(); ctx.moveTo(x - 5, 11); ctx.lineTo(x - 5.5, 4); ctx.lineTo(x - 2, 7); ctx.lineTo(x, 3); ctx.lineTo(x + 2, 7); ctx.lineTo(x + 5.5, 4); ctx.lineTo(x + 5, 11); ctx.closePath();
+        ctx.beginPath(); ctx.moveTo(x - 5, 3); ctx.lineTo(x + 5, 3); ctx.lineTo(x, 11); ctx.closePath();
         ctx.fillStyle = col.sap; ctx.fill();
       } else {
         ctx.beginPath(); ctx.arc(x, y0, hov ? 8 : 6.5, 0, Math.PI * 2);

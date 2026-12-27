@@ -14,12 +14,12 @@ export const INVARIANTS = {
   8: ["Nodes pass their internal checks", "A node failed an internal consistency check, or could not start on its own disk."],
 };
 
-const RING_OK = `<svg viewBox="0 0 72 72" aria-hidden="true"><circle cx="36" cy="36" r="33" fill="var(--bark)"/><circle cx="36" cy="36" r="29" fill="var(--sapwood)"/>
-  <circle cx="36" cy="36" r="24" fill="var(--heart)"/><circle cx="36" cy="36" r="18" fill="none" stroke="var(--sapwood)" stroke-opacity=".45"/><circle cx="36" cy="36" r="12" fill="none" stroke="var(--sapwood)" stroke-opacity=".45"/>
-  <path d="M24 37l8 8 16-18" fill="none" stroke="#fff6e6" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1"><animate attributeName="stroke-dashoffset" to="0" dur=".5s" begin=".25s" fill="freeze"/></path></svg>`;
-const RING_BAD = `<svg viewBox="0 0 72 72" aria-hidden="true"><circle cx="36" cy="36" r="33" fill="var(--bark)"/><circle cx="36" cy="36" r="29" fill="var(--ash)"/>
-  <circle cx="36" cy="36" r="24" fill="var(--ember)"/><path d="M36 3 L31 20 L40 30 L33 44 L41 56 L37 69" fill="none" stroke="var(--bark)" stroke-width="3" stroke-linejoin="round"/>
-  <path d="M5 30 L20 33 L28 40" fill="none" stroke="var(--bark)" stroke-width="2.4" stroke-linejoin="round"/></svg>`;
+// The verdict's mark is the same dial the brokers are drawn as.
+const dial = (tone, mark) => `<svg viewBox="0 0 72 72" aria-hidden="true"><circle cx="36" cy="36" r="34" fill="var(--bark)"/>
+  <circle cx="36" cy="36" r="30" fill="none" stroke="var(${tone})" stroke-width="4" stroke-dasharray="1.4 3.31"/>
+  <circle cx="36" cy="36" r="23" fill="var(${tone})"/>${mark}</svg>`;
+const RING_OK = dial("--leaf", `<path d="M25 37l8 8 15-17" fill="none" stroke="var(--bark)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>`);
+const RING_BAD = dial("--ember", `<path d="M27 27l18 18M45 27L27 45" fill="none" stroke="var(--bark)" stroke-width="5" stroke-linecap="round"/>`);
 
 export function renderVerdict(el, v, ctx) {
   const broken = {};

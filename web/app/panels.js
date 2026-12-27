@@ -1,8 +1,8 @@
 // The side panels: per-node log strips, the event feed and the client operations.
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
-// Leader epochs get colours along the wood: older epochs darker.
-const EPOCH = ["#8a3219", "#b5532c", "#d9871f", "#6e8f3a", "#3f7a8a", "#7a4f8a", "#a8402e", "#c9a03a"];
+// One colour per leader epoch, chosen to read on both themes.
+const EPOCH = ["#6d7fa8", "#3d7be0", "#d9901f", "#219c77", "#8a72d6", "#c95f86", "#2f9bbd", "#a8912f"];
 export const epochColor = (e) => EPOCH[((e % EPOCH.length) + EPOCH.length) % EPOCH.length];
 
 export class LogView {

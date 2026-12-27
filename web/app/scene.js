@@ -1,9 +1,9 @@
-// The living cluster diagram, drawn on a canvas. Each broker is a cross-section of a
-// tree: the dark ringlog core is the committed log of the Raft group in focus (its
-// radius grows with the high watermark, on one scale for every node, so a lagging
-// follower has a smaller core), the pale sapwood band outside it is what the node
-// has written but not committed, the bark is the node. Messages are drops of sap
-// travelling along the links; a crash cracks the bark.
+// The living cluster diagram, drawn on a canvas. Each broker is a dial: the
+// solid core is the committed log of the Raft group in focus (its radius grows
+// with the high watermark, on one scale for every node, so a lagging follower
+// has a smaller core), the amber band outside it is what the node has written
+// but not committed, and the leader's bezel is lit. Messages are points of
+// light travelling along the links; a crash cracks the dial.
 //
 // Everything drawn comes from the simulator's `state` and `events` results. Two
 // things are drawn by inference and say so here: a delivered response event names
@@ -54,8 +54,8 @@ export class Scene {
   readColors() {
     const cs = getComputedStyle(document.documentElement);
     this.col = {};
-    for (const k of ["paper", "paper-2", "paper-3", "card", "ink", "ink-2", "ink-dim", "line", "line-2", "heart", "heart-2", "sap", "sap-hi", "sapwood",
-      "leaf", "leaf-2", "ember", "frost", "mud", "bark", "ash"]) this.col[k] = cs.getPropertyValue("--" + k).trim() || "#888";
+    for (const k of ["paper", "paper-2", "paper-3", "card", "stage", "ink", "ink-2", "ink-dim", "line", "line-2", "heart", "heart-2", "sap", "sap-hi", "sapwood",
+      "leaf", "leaf-2", "ember", "frost", "mud", "bark", "ash", "flight"]) this.col[k] = cs.getPropertyValue("--" + k).trim() || "#888";
     this.dark = (cs.getPropertyValue("color-scheme") || "").includes("dark");
     this.fontMono = cs.getPropertyValue("--mono").trim() || "monospace";
     this.fontDisplay = cs.getPropertyValue("--display").trim() || "serif";
@@ -107,12 +107,14 @@ export class Scene {
 
   layout() {
     if (!this.n) return;
-    const { w, h } = this;
+    const { w } = this;
     const small = w < 560;
+    // the legend has its own band along the bottom; the cluster stays above it
+    const h = this.h - (small ? 0 : 24);
     this.cx = w / 2;
     const span = Math.min(w, h);
     this.ringR = span * (this.n === 5 ? 0.33 : 0.3);
-    this.cy = h * 0.5 + this.ringR * (this.n === 3 ? 0.2 : 0.08);
+    this.cy = h * 0.5 + this.ringR * (this.n === 3 ? 0.13 : 0.03);
     this.R = Math.max(small ? 26 : 36, Math.min(84, span * (this.n === 5 ? (small ? 0.085 : 0.092) : (small ? 0.105 : 0.118))));
     let k = 0;
     for (const nd of this.nodes.values()) {
@@ -302,7 +304,7 @@ export class Scene {
       if (/^AppendEntries reply/.test(t)) return { color: this.col["sap-hi"], r: 2.2, group };
       if (/^AppendEntries/.test(t)) {
         const beat = /\b0 bytes of batches/.test(t);
-        return { color: this.col.sap, r: beat ? 2.4 : 3.6, group, beat };
+        return { color: this.col.flight, r: beat ? 2.4 : 3.6, group, beat };
       }
       return { color: this.col["ink-dim"], r: 2, group };
     }
@@ -344,7 +346,7 @@ export class Scene {
   // ---------------------------------------------------------------- effects
   crash(nd, now) {
     nd.crashT = now;
-    this.fx.push({ type: "stamp", nd, t0: now, dur: 1700, text: (nd.downMode || "crash").toUpperCase() });
+    this.fx.push({ type: "stamp", nd, t0: now, dur: 1700, text: (nd.downMode || "crash").replace(/^./, (c) => c.toUpperCase()) });
     this.fx.push({ type: "shock", nd, t0: now, dur: 700, color: this.col.ember });
     this.debris(nd, now, this.col.bark, 18);
     this.debris(nd, now, this.col.sap, 8);
@@ -356,7 +358,7 @@ export class Scene {
     for (let i = 0; i < 16; i++) {
       const a = (i / 16) * TAU + Math.random() * 0.3;
       const v = 0.06 + Math.random() * 0.08;
-      this.fx.push({ type: "leaf", nd, t0: now, dur: 1100 + Math.random() * 500, a, v, rot: Math.random() * TAU, color: i % 3 ? this.col.sap : this.col.leaf });
+      this.fx.push({ type: "leaf", nd, t0: now, dur: 900 + Math.random() * 500, a, v, rot: Math.random() * TAU, color: i % 3 ? this.col.sap : this.col.leaf });
     }
   }
   debris(nd, now, color, n) {
@@ -533,16 +535,32 @@ export class Scene {
     if (this.drag || [...this.nodes.values()].some((n) => n.springFrom || n.iso !== n.isoTarget)) this.updateHits();
   }
 
-  // The stage is itself a cross-section: faint rings around the cluster.
+  // The stage is a drafting sheet: a fine grid, and the construction circle the
+  // brokers are set out on.
   drawBackdrop(ctx) {
-    const r0 = this.ringR * 0.35;
-    const max = Math.hypot(this.w, this.h) * 0.6;
+    const step = 30;
+    const { w, h, cx, cy, col } = this;
     ctx.lineWidth = 1;
-    let k = 0;
-    for (let r = r0; r < max; r += 18 + (k % 3) * 7, k++) {
-      ctx.beginPath(); ctx.ellipse(this.cx, this.cy, r * 1.08, r, 0, 0, TAU);
-      ctx.strokeStyle = withA(this.col.mud, k % 4 === 0 ? 0.1 : 0.05); ctx.stroke();
+    for (const major of [false, true]) {
+      ctx.beginPath();
+      for (const [centre, size, vertical] of [[cx, w, true], [cy, h, false]]) {
+        for (let k = -Math.ceil(centre / step); centre + k * step < size; k++) {
+          if ((k % 5 === 0) !== major) continue;
+          const at = Math.round(centre + k * step) + 0.5;
+          if (vertical) { ctx.moveTo(at, 0); ctx.lineTo(at, h); } else { ctx.moveTo(0, at); ctx.lineTo(w, at); }
+        }
+      }
+      ctx.strokeStyle = withA(col.mud, major ? 0.13 : 0.055);
+      ctx.stroke();
     }
+    const rx = this.ringR * (this.n === 3 ? 1.08 : 1), ry = this.ringR * (this.n === 3 ? 0.98 : 0.95);
+    ctx.save();
+    ctx.setLineDash([2, 6]);
+    ctx.strokeStyle = withA(col.mud, 0.5);
+    ctx.beginPath(); ctx.ellipse(cx, cy, rx, ry, 0, 0, TAU); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.beginPath(); ctx.moveTo(cx - 7, cy); ctx.lineTo(cx + 7, cy); ctx.moveTo(cx, cy - 7); ctx.lineTo(cx, cy + 7); ctx.stroke();
+    ctx.restore();
   }
 
   linkGeom(a, b) {
@@ -681,185 +699,164 @@ export class Scene {
     this.parts = keep;
   }
 
+  // A broker is a dial: a ticked bezel (amber on the leader), and inside it the
+  // log of the group in focus. The solid core is committed, its radius growing
+  // with the high watermark on one scale for every node; the amber band outside
+  // it is written and not yet committed.
   drawNode(ctx, nd, now, vnow) {
     const [x, y] = this.pos(nd);
     const R = this.R;
     const col = this.col;
     const g = nd.g;
     const gray = nd.gray;
-    const wood = (c) => mix(c, col.ash, gray * 0.85);
-    // plug and cord (drawn under the trunk)
+    const tone = (c) => mix(c, col.ash, gray * 0.85);
+    // plug and cord (drawn under the dial)
     this.drawPlug(ctx, nd, x, y);
-    // leader halo
-    if (nd.crown > 0.02) {
-      const pulse = 0.5 + 0.5 * Math.sin(now / 520);
-      ctx.beginPath(); ctx.arc(x, y, R + 8 + pulse * 2, 0, TAU);
-      ctx.fillStyle = withA(col["sap-hi"], 0.16 * nd.crown); ctx.fill();
-    }
-    // shadow
-    ctx.beginPath(); ctx.ellipse(x + 3, y + R * 0.92, R * 0.9, R * 0.18, 0, 0, TAU);
-    ctx.fillStyle = withA(this.dark ? "#000000" : "#3a2010", this.dark ? 0.45 : 0.13); ctx.fill();
-    // bark
-    ctx.beginPath();
-    const nb = nd.bark.length;
-    for (let i = 0; i <= nb; i++) {
-      const a = (i / nb) * TAU;
-      const r = R * (1 + (nd.bark[i % nb] - 0.5) * 0.035);
-      const px = x + Math.cos(a) * r, py = y + Math.sin(a) * r;
-      i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
-    }
-    ctx.closePath();
-    ctx.fillStyle = wood(col.bark); ctx.fill();
-    // wood: light outer (unwritten capacity), pale sapwood (uncommitted), dark ringlog (committed)
-    const Rw = R - 5;
-    const full = Rw * 0.9;
-    const coreR = Math.max(2, full * Math.sqrt(Math.min(1, nd.core / this.scale)));
-    const sapR = Math.min(Rw - 1, coreR + Math.min(14, nd.sap * 2.2) + (nd.sap > 0.3 ? 1.5 : 0));
-    const grd = ctx.createRadialGradient(x - R * 0.25, y - R * 0.3, 2, x, y, Rw);
-    grd.addColorStop(0, wood(mix(col.sapwood, col.card, 0.45)));
-    grd.addColorStop(1, wood(mix(col.sapwood, col["paper-3"], 0.35)));
-    ctx.beginPath(); ctx.arc(x, y, Rw, 0, TAU); ctx.fillStyle = grd; ctx.fill();
-    // the grain: faint rings all the way out (texture, not data)
-    ctx.lineWidth = 0.8;
-    for (let rr = 5, k = 0; rr < Rw - 1; rr += 4.2, k++) {
+    // bezel, on a flat offset shadow (a blurred one is costly to redraw every frame)
+    ctx.beginPath(); ctx.arc(x, y + R * 0.1, R * 1.04, 0, TAU); ctx.fillStyle = this.dark ? "rgba(0,6,22,.35)" : "rgba(20,45,95,.09)"; ctx.fill();
+    ctx.beginPath(); ctx.arc(x, y, R, 0, TAU); ctx.fillStyle = col.bark; ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(x, y, R, 0, TAU);
+    ctx.strokeStyle = nd.crown > 0.5 ? withA(col.flight, 0.95) : col["line-2"]; ctx.stroke();
+    // ticks, drawn as two paths: the minor ones and every fifth
+    const tick = mix(tone(col.mud), col.flight, nd.crown);
+    for (const major of [false, true]) {
       ctx.beginPath();
-      for (let s2 = 0; s2 <= 36; s2++) {
-        const a = (s2 / 36) * TAU;
-        const wob = 1 + (nd.bark[(s2 + k * 5) % nb] - 0.5) * 0.05;
-        const px = x + Math.cos(a) * rr * wob, py = y + Math.sin(a) * rr * wob;
-        s2 ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+      for (let i = 0; i < 60; i++) {
+        if ((i % 5 === 0) !== major) continue;
+        const a = (i / 60) * TAU - Math.PI / 2, r0 = R - (major ? 8 : 6), r1 = R - 3;
+        ctx.moveTo(x + Math.cos(a) * r0, y + Math.sin(a) * r0); ctx.lineTo(x + Math.cos(a) * r1, y + Math.sin(a) * r1);
       }
-      ctx.strokeStyle = withA(wood(col.mud), 0.13);
+      ctx.strokeStyle = withA(tick, major ? 0.95 : 0.5);
+      ctx.lineWidth = major ? 1.3 : 1;
       ctx.stroke();
     }
-    // fresh sap: what the node has written but not yet committed
-    if (sapR > coreR + 0.5) {
-      ctx.beginPath(); ctx.arc(x, y, sapR, 0, TAU); ctx.fillStyle = withA(wood(col.sap), 0.55); ctx.fill();
+    // face, with faint guide circles
+    const Rw = R - 11;
+    ctx.beginPath(); ctx.arc(x, y, Rw, 0, TAU); ctx.fillStyle = tone(mix(col.card, col.bark, 0.35)); ctx.fill();
+    ctx.lineWidth = 1;
+    for (let k = 1; k <= 4; k++) {
+      ctx.beginPath(); ctx.arc(x, y, (Rw * k) / 4, 0, TAU);
+      ctx.strokeStyle = withA(tone(col.mud), k === 4 ? 0.45 : 0.2); ctx.stroke();
     }
-    const hg = ctx.createRadialGradient(x, y, 0, x, y, coreR);
-    hg.addColorStop(0, wood(mix(col.heart, col.bark, 0.45))); hg.addColorStop(0.8, wood(col.heart)); hg.addColorStop(1, wood(col["heart-2"]));
-    ctx.beginPath(); ctx.arc(x, y, coreR, 0, TAU); ctx.fillStyle = hg; ctx.fill();
-    // growth rings: one per `unit` committed records, same scale on every node
+    const full = Rw * 0.92;
+    const coreR = Math.max(2.5, full * Math.sqrt(Math.min(1, nd.core / this.scale)));
+    const sapR = Math.min(Rw, coreR + Math.min(14, nd.sap * 2.2) + (nd.sap > 0.3 ? 1.5 : 0));
+    // written but not yet committed
+    if (sapR > coreR + 0.5) {
+      ctx.beginPath(); ctx.arc(x, y, sapR, 0, TAU); ctx.arc(x, y, coreR, 0, TAU, true);
+      ctx.fillStyle = withA(tone(col.flight), 0.85); ctx.fill();
+    }
+    // committed
+    ctx.beginPath(); ctx.arc(x, y, coreR, 0, TAU); ctx.fillStyle = tone(col.heart); ctx.fill();
+    // one ring per `unit` committed records, the same scale on every node
     const unit = niceUnit(this.scale / 12);
     const rings = Math.floor(nd.core / unit);
-    ctx.lineWidth = 1;
-    const first = Math.max(1, rings - 30);
-    for (let k = first; k <= rings; k++) {
+    for (let k = Math.max(1, rings - 30); k <= rings; k++) {
       const rr = full * Math.sqrt((k * unit) / this.scale);
       if (rr > coreR) break;
-      ctx.beginPath();
-      for (let s = 0; s <= 40; s++) {
-        const a = (s / 40) * TAU;
-        const wob = 1 + (nd.bark[(s + k * 3) % nb] - 0.5) * 0.035;
-        const px = x + Math.cos(a) * rr * wob, py = y + Math.sin(a) * rr * wob;
-        s ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
-      }
-      ctx.strokeStyle = withA(wood(col.sapwood), k % 2 ? 0.42 : 0.24);
-      ctx.stroke();
+      ctx.beginPath(); ctx.arc(x, y, rr, 0, TAU);
+      ctx.strokeStyle = withA(col.bark, k % 5 === 0 ? 0.6 : 0.28); ctx.stroke();
     }
-    // the pith
-    ctx.beginPath(); ctx.arc(x + 1, y - 1, Math.min(4, coreR * 0.3), 0, TAU); ctx.fillStyle = wood(col.bark); ctx.globalAlpha = 0.5; ctx.fill(); ctx.globalAlpha = 1;
-    // commit pulse: the edge of the core glows when the high watermark moves
+    ctx.beginPath(); ctx.arc(x, y, Math.min(2.5, coreR * 0.5), 0, TAU); ctx.fillStyle = col.bark; ctx.fill();
+    // commit pulse: the edge of the core lights when the high watermark moves
     const pt = (now - nd.pulseT) / 500;
-    if (pt < 1 && nd.up) { ctx.beginPath(); ctx.arc(x, y, coreR, 0, TAU); ctx.strokeStyle = withA(col["sap-hi"], 0.9 * (1 - pt)); ctx.lineWidth = 2.5; ctx.stroke(); }
-    // truncation: the core edge flashes ember
+    if (pt < 1 && nd.up) { ctx.beginPath(); ctx.arc(x, y, coreR + pt * 3, 0, TAU); ctx.strokeStyle = withA(col.sapwood, 0.9 * (1 - pt)); ctx.lineWidth = 2; ctx.stroke(); }
+    // truncation: the core edge flashes
     const tt = (now - nd.truncT) / 1200;
     if (tt < 1) { ctx.beginPath(); ctx.arc(x, y, sapR + 2, 0, TAU); ctx.strokeStyle = withA(col.ember, 1 - tt); ctx.lineWidth = 3; ctx.setLineDash([3, 3]); ctx.stroke(); ctx.setLineDash([]); }
     // reduced motion: a static glow instead of travelling drops
     if (nd.glow && now - nd.glow < 300) { ctx.beginPath(); ctx.arc(x, y, R + 3, 0, TAU); ctx.strokeStyle = withA(col.sap, 0.5); ctx.lineWidth = 2; ctx.stroke(); }
-    // cracks
+    // damage
     if (nd.crack > 0.01) {
-      ctx.strokeStyle = this.dark ? "#000" : col.bark; ctx.lineWidth = 2; ctx.lineJoin = "round";
+      ctx.strokeStyle = withA(col.ember, 0.9); ctx.lineWidth = 1.4; ctx.lineJoin = "round";
       for (const cr of nd.cracks) {
         ctx.beginPath();
         const upto = Math.ceil(cr.length * nd.crack);
         for (let s = 0; s < upto; s++) {
           const [a, f] = cr[s];
-          const r = lerp(R * 0.08, R * 1.02, f);
+          const r = lerp(R * 0.08, R * 1.0, f);
           const px = x + Math.cos(a) * r, py = y + Math.sin(a) * r;
           s ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
         }
         ctx.stroke();
       }
     }
-    // recovering after restart: a sweep around the bark
+    // recovering after restart: a sweep around the bezel
     const rt = (now - nd.restartT) / 1100;
     if (rt < 1) {
       ctx.beginPath(); ctx.arc(x, y, R + 4, -Math.PI / 2, -Math.PI / 2 + TAU * ease(rt));
-      ctx.strokeStyle = withA(col.leaf, 1 - rt * 0.6); ctx.lineWidth = 3; ctx.stroke();
+      ctx.strokeStyle = withA(col.leaf, 1 - rt * 0.6); ctx.lineWidth = 2.5; ctx.stroke();
     }
     // candidate: a dashed orbit that turns
     if (g && nd.up && (g.role === "candidate" || g.role === "pre-candidate")) {
       ctx.save(); ctx.translate(x, y); ctx.rotate(now / 600);
       ctx.beginPath(); ctx.arc(0, 0, R + 7, 0, TAU); ctx.setLineDash([5, 7]);
-      ctx.strokeStyle = withA(col.ember, g.role === "candidate" ? 0.95 : 0.55); ctx.lineWidth = 2; ctx.stroke(); ctx.restore(); ctx.setLineDash([]);
+      ctx.strokeStyle = withA(col.ember, g.role === "candidate" ? 0.95 : 0.55); ctx.lineWidth = 1.6; ctx.stroke(); ctx.restore(); ctx.setLineDash([]);
     }
     const st = nd.st;
     const vn = this.now ?? vnow;
-    // stalled clock: frost over the trunk and a clock whose hands have stopped
+    // stalled clock: frost over the face and a timer
     if (st && st.up && st.clock_stalled_until_ms > vn) {
-      ctx.beginPath(); ctx.arc(x, y, R - 2, 0, TAU); ctx.fillStyle = withA(col.frost, 0.28); ctx.fill();
-      for (let i = 0; i < 8; i++) {
-        const a = (i / 8) * TAU + 0.2;
-        ctx.beginPath(); ctx.moveTo(x + Math.cos(a) * (R - 2), y + Math.sin(a) * (R - 2)); ctx.lineTo(x + Math.cos(a) * (R + 6), y + Math.sin(a) * (R + 6));
-        ctx.strokeStyle = withA(col.frost, 0.8); ctx.lineWidth = 1.5; ctx.stroke();
+      ctx.beginPath(); ctx.arc(x, y, Rw, 0, TAU); ctx.fillStyle = withA(col.frost, 0.22); ctx.fill();
+      for (let i = 0; i < 12; i++) {
+        const a = (i / 12) * TAU + 0.13;
+        ctx.beginPath(); ctx.moveTo(x + Math.cos(a) * (R + 2), y + Math.sin(a) * (R + 2)); ctx.lineTo(x + Math.cos(a) * (R + 7), y + Math.sin(a) * (R + 7));
+        ctx.strokeStyle = withA(col.frost, 0.85); ctx.lineWidth = 1.2; ctx.stroke();
       }
-      this.badgeTimer(ctx, x + R * 0.78, y - R * 0.78, "clock", (st.clock_stalled_until_ms - vn), col.frost);
+      this.badgeTimer(ctx, x + R * 0.8, y - R * 0.8, "clock", (st.clock_stalled_until_ms - vn), col.frost);
     }
     if (st && st.up && st.slow_disk_until_ms > vn) {
       ctx.save(); ctx.translate(x, y); ctx.rotate(now / 2400);
-      ctx.beginPath(); ctx.arc(0, 0, R + 5, 0, TAU); ctx.setLineDash([2, 6]); ctx.strokeStyle = col.mud; ctx.lineWidth = 4; ctx.stroke(); ctx.restore(); ctx.setLineDash([]);
-      this.badgeTimer(ctx, x - R * 0.78, y - R * 0.78, "disk", (st.slow_disk_until_ms - vn), col.mud);
+      ctx.beginPath(); ctx.arc(0, 0, R + 5, 0, TAU); ctx.setLineDash([2, 6]); ctx.strokeStyle = col.mud; ctx.lineWidth = 3; ctx.stroke(); ctx.restore(); ctx.setLineDash([]);
+      this.badgeTimer(ctx, x - R * 0.8, y - R * 0.8, "disk", (st.slow_disk_until_ms - vn), col.mud);
     }
-    // crown for the leader of the group in focus
+    // the leader's index mark, at twelve o'clock
     if (nd.crown > 0.02) {
       const ct = (now - nd.crownT) / 700;
       const s = ct < 1 ? back(ct) : 1;
-      const cy = y - R - 13 - (ct < 1 ? (1 - ease(ct)) * 30 : 0);
-      ctx.save(); ctx.translate(x, cy); ctx.scale(s * nd.crown, s * nd.crown);
-      ctx.beginPath();
-      ctx.moveTo(-11, 5); ctx.lineTo(-13, -6); ctx.lineTo(-5, 0); ctx.lineTo(0, -9); ctx.lineTo(5, 0); ctx.lineTo(13, -6); ctx.lineTo(11, 5); ctx.closePath();
-      ctx.fillStyle = col.sap; ctx.fill(); ctx.strokeStyle = col.bark; ctx.lineWidth = 1.2; ctx.stroke();
+      const my = y - R - 9 - (ct < 1 ? (1 - ease(ct)) * 22 : 0);
+      ctx.save(); ctx.translate(x, my); ctx.scale(s * nd.crown, s * nd.crown);
+      ctx.beginPath(); ctx.moveTo(-7, -6); ctx.lineTo(7, -6); ctx.lineTo(0, 5); ctx.closePath();
+      ctx.fillStyle = col.flight; ctx.fill();
       ctx.restore();
     }
-    // badges: this node's role in every Raft group, in a small arc above it
+    // this node's role in every Raft group, in a small arc above it
     const groups = nd.groups || [];
     groups.forEach((gr, i) => {
-      const a = -Math.PI / 2 + (i - (groups.length - 1) / 2) * 0.24 + (nd.crown > 0.5 ? 0 : 0);
+      const a = -Math.PI / 2 + (i - (groups.length - 1) / 2) * 0.22;
       const br = R + (nd.crown > 0.5 ? 26 : 12);
-      const bx = x + Math.cos(a) * br * (nd.crown > 0.5 ? 1.25 : 1), by = y + Math.sin(a) * br;
-      if (nd.crown > 0.5 && Math.abs(bx - x) < 16) return; // the crown covers the middle badges
+      const bx = x + Math.cos(a) * br * (nd.crown > 0.5 ? 1.2 : 1), by = y + Math.sin(a) * br;
+      if (nd.crown > 0.5 && Math.abs(bx - x) < 15) return; // the index mark covers the middle badges
       const focus = gr.name === this.focus;
       const flash = nd.badgeT && nd.badgeT[gr.name] ? Math.max(0, 1 - (now - nd.badgeT[gr.name]) / 800) : 0;
-      ctx.beginPath(); ctx.arc(bx, by, (focus ? 4.2 : 3.2) + flash * 3, 0, TAU);
-      if (gr.role === "leader") { ctx.fillStyle = col.sap; ctx.fill(); }
+      ctx.beginPath(); ctx.arc(bx, by, (focus ? 3.8 : 2.8) + flash * 3, 0, TAU);
+      if (gr.role === "leader") { ctx.fillStyle = col.flight; ctx.fill(); }
       else if (gr.role === "candidate" || gr.role === "pre-candidate") { ctx.fillStyle = col.ember; ctx.fill(); }
-      else { ctx.fillStyle = col.card; ctx.fill(); ctx.strokeStyle = col["ink-dim"]; ctx.lineWidth = 1; ctx.stroke(); }
+      else { ctx.fillStyle = col.stage; ctx.fill(); ctx.strokeStyle = col["ink-dim"]; ctx.lineWidth = 1; ctx.stroke(); }
       if (focus) { ctx.strokeStyle = col.ink; ctx.lineWidth = 1.2; ctx.stroke(); }
     });
     // labels
-    ctx.textAlign = "center"; ctx.textBaseline = "alphabetic";
-    const ly = y + R + 18;
+    const big = R > 50;
+    const ly = y + R + 22;
     const role = !nd.up ? "down" : g ? ROLE_LABEL[g.role] || g.role : "starting";
-    const roleCol = !nd.up ? col.ember : g && g.role === "leader" ? col.heart : g && /candidate/.test(g.role) ? col.ember : col["ink-2"];
-    ctx.font = `600 ${this.R > 50 ? 17 : 14}px ${this.fontDisplay}`;
-    ctx.fillStyle = col.ink;
-    const name = `node ${nd.id}`;
-    const nw = ctx.measureText(name + "  ").width;
-    ctx.font = `600 ${this.R > 50 ? 11 : 10}px ${this.fontMono}`;
-    const rl = role.toUpperCase();
-    const rw = ctx.measureText(rl).width;
+    const roleCol = !nd.up ? col.ember : g && g.role === "leader" ? col.sap : g && /candidate/.test(g.role) ? col.ember : col["ink-dim"];
+    const nameFont = `650 ${big ? 15 : 13}px ${this.fontDisplay}`;
+    const roleFont = `500 ${big ? 13 : 11.5}px ${this.fontDisplay}`;
+    ctx.textBaseline = "alphabetic"; ctx.textAlign = "left";
+    const name = `Node ${nd.id}`;
+    ctx.font = nameFont; const nw = ctx.measureText(name).width + 8;
+    ctx.font = roleFont; const rw = ctx.measureText(role).width;
     const x0 = x - (nw + rw) / 2;
-    ctx.textAlign = "left";
-    ctx.font = `600 ${this.R > 50 ? 17 : 14}px ${this.fontDisplay}`; ctx.fillStyle = col.ink; ctx.fillText(name, x0, ly);
-    ctx.font = `600 ${this.R > 50 ? 11 : 10}px ${this.fontMono}`; ctx.fillStyle = roleCol; ctx.fillText(rl, x0 + nw, ly);
+    ctx.font = nameFont; ctx.fillStyle = col.ink; ctx.fillText(name, x0, ly);
+    ctx.font = roleFont; ctx.fillStyle = roleCol; ctx.fillText(role, x0 + nw, ly);
     ctx.textAlign = "center";
-    ctx.font = `500 ${this.R > 50 ? 11 : 9.5}px ${this.fontMono}`; ctx.fillStyle = col["ink-dim"];
+    ctx.font = `400 ${big ? 12 : 11}px ${this.fontMono}`; ctx.fillStyle = col["ink-dim"];
     let sub = "";
-    if (nd.up && g) sub = `term ${g.term} · log ${g.log_end} · hw ${g.high_watermark}`;
-    else if (!nd.up) sub = nd.downMode ? nd.downMode : "pull the plug: crashed";
+    if (nd.up && g) sub = `term ${g.term}, log ${g.log_end}, hw ${g.high_watermark}`;
+    else if (!nd.up) sub = nd.downMode ? nd.downMode : "plug pulled";
     else sub = "booting";
-    ctx.fillText(sub, x, ly + 15);
+    ctx.fillText(sub, x, ly + 16);
   }
 
   badgeTimer(ctx, x, y, kind, left, color) {
@@ -888,15 +885,15 @@ export class Scene {
       const bob = Math.sin(performance.now() / 260) * 3;
       const right = Math.cos(a) > 0;
       const tx = px + (right ? 16 : -16) + (right ? bob : -bob);
-      ctx.font = `600 11px ${this.fontMono}`; ctx.textAlign = right ? "left" : "right"; ctx.textBaseline = "middle";
-      const label = "drag me: pull the plug";
+      ctx.font = `600 11.5px ${this.fontDisplay}`; ctx.textAlign = right ? "left" : "right"; ctx.textBaseline = "middle";
+      const label = "Drag to pull the plug";
       const tw = ctx.measureText(label).width;
       // keep the label on the stage: if it would run off an edge, slide it in and drop it under the plug
       let bx = right ? tx - 6 : tx - tw - 6, by = py - 11;
       const cl = Math.max(4, Math.min(this.w - tw - 16, bx));
       if (cl !== bx) { bx = cl; by = py + 16; }
       ctx.fillStyle = col.ink; ctx.beginPath();
-      ctx.roundRect ? ctx.roundRect(bx, by, tw + 12, 22, 11) : ctx.rect(bx, by, tw + 12, 22);
+      ctx.roundRect ? ctx.roundRect(bx, by, tw + 12, 22, 6) : ctx.rect(bx, by, tw + 12, 22);
       ctx.fill();
       ctx.textAlign = "left";
       ctx.fillStyle = col.paper; ctx.fillText(label, bx + 6, by + 11.5);
@@ -943,14 +940,15 @@ export class Scene {
       } else if (f.type === "stamp") {
         const [x, y] = this.pos(f.nd);
         const s = t < 0.12 ? 1.7 - (t / 0.12) * 0.7 : 1;
-        ctx.save(); ctx.translate(x, y); ctx.rotate(-0.16); ctx.scale(s, s);
+        ctx.save(); ctx.translate(x, y); ctx.scale(s, s);
         ctx.globalAlpha = t > 0.7 ? (1 - t) / 0.3 : 1;
-        ctx.font = `700 ${Math.max(10, Math.round(this.R * 0.2))}px ${this.fontMono}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.font = `650 ${Math.max(11, Math.round(this.R * 0.2))}px ${this.fontDisplay}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
         const tw = ctx.measureText(f.text).width + 14;
         const th = Math.max(16, this.R * 0.36);
-        ctx.fillStyle = withA(this.col.card, 0.85); ctx.fillRect(-tw / 2, -th / 2, tw, th);
-        ctx.strokeStyle = this.col.ember; ctx.lineWidth = 2.5; ctx.strokeRect(-tw / 2, -th / 2, tw, th);
-        ctx.fillStyle = this.col.ember; ctx.fillText(f.text, 0, 1);
+        ctx.fillStyle = this.col.ember; ctx.beginPath();
+        ctx.roundRect ? ctx.roundRect(-tw / 2, -th / 2, tw, th, 6) : ctx.rect(-tw / 2, -th / 2, tw, th);
+        ctx.fill();
+        ctx.fillStyle = this.col.bark; ctx.fillText(f.text, 0, 1);
         ctx.restore();
       } else if (f.type === "tear") {
         const g = this.linkGeom(f.a, f.b);
