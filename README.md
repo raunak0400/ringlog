@@ -131,6 +131,12 @@ group on the node has a known leader, which is what a rolling restart waits for.
 
 ## Results so far
 
+> **About the IDs below.** The commit IDs and CI run numbers quoted here, in `reports/` and in `docs/`
+> belong to the project's original repository. It was lost, and this one was rebuilt from a local copy
+> of the code, so those IDs do not resolve here.
+> [This repository's own CI runs](https://github.com/raunak0400/ringlog/actions/workflows/ci.yml)
+> are the ones that can be checked.
+
 Every number below is produced by a script in this repository and stored in a file under
 `reports/`; the footnote names the file and key. Numbers come from one shared Windows
 laptop or, where a row says so, Linux CI (see each report's `meta` block); outside the head-to-head section further
