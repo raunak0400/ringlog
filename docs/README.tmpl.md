@@ -1,5 +1,8 @@
 # Ringlog
 
+[![ci](https://github.com/raunak0400/ringlog/actions/workflows/ci.yml/badge.svg)](https://github.com/raunak0400/ringlog/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 **Author:** Raunak Kumar Jha ([@raunak0400](https://github.com/raunak0400))
 
 A message broker written from scratch in Go that speaks Kafka's wire protocol, built
@@ -10,7 +13,7 @@ all 203 of Kafka's message definitions, and the broker serves 22 API keys
 groups and topic administration. No transactions, no fetch sessions.
 
 **How this was built.** Ringlog was built by its owner directing AI coding agents
-(Anthropic's Claude, through Claude Code; the commits say so); the code was not typed by
+(Anthropic's Claude, through Claude Code); the code was not typed by
 hand. What stands behind it is outside verification, not trust in
 the author: every client test must pass against real Apache Kafka before it counts
 against Ringlog; the wire codec is generated from Apache Kafka's own message
@@ -455,5 +458,5 @@ Large downloads go under `$RINGLOG_DATA` (default `.data/`, git-ignored).
 
 ## Licence
 
-MIT. Kafka's message definitions under `protocol/definitions/` are Apache-2.0; see
+[MIT](LICENSE). Kafka's message definitions under `protocol/definitions/` are Apache-2.0; see
 `THIRD_PARTY.md`.
