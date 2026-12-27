@@ -23,13 +23,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 28
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Rolling restart, repeated
         run: scripts/ci-k8s-rolling.sh -reps "${{ inputs.reps }}" -report "$GITHUB_WORKSPACE/reports/kubernetes-stall-ci.json"
       - name: Pack the evidence
         if: always()
         run: tar -czf k8s-evidence.tgz -C "$RINGLOG_DATA/k8s" evidence || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: k8s-stall-evidence
