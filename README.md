@@ -48,7 +48,7 @@ builds and deploys it. Locally, after `scripts/wasm.sh`:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/demo-desktop-dark.jpg">
-  <img alt="The demo page: three brokers drawn as tree cross-sections, with messages in flight between them, a timeline and the fault controls" src="docs/img/demo-desktop-light.jpg" width="720">
+  <img alt="The demo page: three brokers drawn as dials showing their committed logs, with messages in flight between them, a timeline and the fault controls" src="docs/img/demo-desktop-light.jpg" width="720">
 </picture>
 
 Pull a broker's plug, drag a broker away to cut its links, stall a clock, slow a disk, or
