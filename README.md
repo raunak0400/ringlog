@@ -39,10 +39,10 @@ what it implements, so a client finds out in the handshake.
 
 ## Live demo
 
-**[raunak0400.github.io/ringlog](https://raunak0400.github.io/ringlog/)**
+**[ringlog.raunakj.wtf](https://ringlog.raunakj.wtf/)**
 runs the cluster simulator in your browser: the same Go code as `internal/sim`, built for
-WebAssembly and run in a Web Worker, not a recording; `.github/workflows/pages.yml`
-builds and deploys it. Locally, after `scripts/wasm.sh`:
+WebAssembly and run in a Web Worker, not a recording; Vercel builds it from `vercel.json`
+on every push. Locally, after `scripts/wasm.sh`:
 `web/tools/assemble.sh .data/site && node web/test/serve.mjs .data/site`, then open
 `http://127.0.0.1:8137/ringlog/` (the server mimics Pages, prefix included).
 
