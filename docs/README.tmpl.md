@@ -31,7 +31,7 @@ Unmodified Kafka clients and Apache Kafka's own command-line tools are the judge
 
 ## At a glance
 
-| | |
+| Measure | Result |
 |---|---|
 | **Real clients** | **@PASSED_ALL@ of 108** matrix cells pass: six unmodified Kafka clients and tools, 18 operations each, 0 failures |
 | **Simulated faults** | **@SIM_SEEDS@** seeded cluster runs with @SIM_FAULTS@ injected faults: **@SIM_VIOL@** invariant violations |
