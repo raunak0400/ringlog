@@ -19,9 +19,3 @@ mkdir -p web/dist
 GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w" -o web/dist/sim.wasm ./cmd/simwasm
 cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" web/dist/
 bash web/tools/assemble.sh _site
-
-# While the repository is private, links into it would be 404s for visitors.
-# Set SOURCE_PUBLIC=1 in the Vercel project once it is public.
-if [ "${SOURCE_PUBLIC:-0}" != 1 ]; then
-  sed -i '/href="https:\/\/github\.com\/raunak0400\/ringlog/d' _site/index.html
-fi
