@@ -138,6 +138,7 @@ group on the node has a known leader, which is what a rolling restart waits for.
 ## Architecture
 
 ```mermaid
+%%{init: {'flowchart': {'wrappingWidth': 420}}}%%
 flowchart TB
     clients["Kafka clients · admin HTTP · web console"] --> server
     browser["Browser demo (WebAssembly)"] --> sim
