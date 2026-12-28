@@ -1,69 +1,76 @@
+<div align="center">
+
+<img src="web/app/icon.svg" alt="" width="76">
+
 # Ringlog
 
+**A Kafka-compatible message broker, written from scratch in Go around a deterministic core.**
+
+Unmodified Kafka clients and Apache Kafka's own command-line tools are the judge of whether it works.
+
 [![ci](https://github.com/raunak0400/ringlog/actions/workflows/ci.yml/badge.svg)](https://github.com/raunak0400/ringlog/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)
+![Kafka protocol](https://img.shields.io/badge/wire_protocol-Apache_Kafka_4.4-231F20?logo=apachekafka&logoColor=white)
+![No dependencies](https://img.shields.io/badge/broker_dependencies-none-2ea44f)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**Author:** Raunak Kumar Jha ([@raunak0400](https://github.com/raunak0400))
+### [▶ Break a cluster in your browser](https://ringlog.raunakj.wtf/)
 
-A message broker written from scratch in Go that speaks Kafka's wire protocol, built
-around a deterministic, event-driven core. Unmodified Kafka clients and Apache Kafka's own
-command-line tools are the judge of whether it works. Scope: the generated codec covers
-all 203 of Kafka's message definitions, and the broker serves 22 API keys
-([`protocol/SUPPORTED.md`](protocol/SUPPORTED.md)): produce, fetch, classic consumer
-groups and topic administration. No transactions, no fetch sessions.
+[Quickstart](#quickstart) &nbsp;·&nbsp; [Results](#results) &nbsp;·&nbsp; [Architecture](#architecture) &nbsp;·&nbsp; [Design](docs/DESIGN.md) &nbsp;·&nbsp; [Build notes](docs/BUILD_NOTES.md) &nbsp;·&nbsp; [Limits](#limits-stated-plainly)
 
-**How this was built.** Ringlog was built by its owner directing AI coding agents
-(Anthropic's Claude, through Claude Code); the code was not typed by
-hand. What stands behind it is outside verification, not trust in
-the author: every client test must pass against real Apache Kafka before it counts
-against Ringlog; the wire codec is generated from Apache Kafka's own message
-definitions and checked against bytes recorded from real clients talking to real Kafka;
-Kafka's own `kafka-dump-log` reads the files Ringlog writes; and each correctness
-checker (codec round trip, storage recovery, crash durability, determinism, exactly-once
-produce, committed offsets) has a deliberately broken variant that it is shown to catch.
+<br>
 
-**Status: all five milestones built.** A broker that runs alone or as a cluster: every
-partition and the cluster's metadata are replicated with Raft, a produce with `acks=all`
-is answered once a quorum holds it durably, and clients fail over by themselves when a
-leader dies. Idempotent produce, long-poll fetch, consumer groups with durable committed
-offsets, topic create, describe and delete, offset lookup. A deterministic simulator runs
-whole clusters under injected faults, with a checker and planted bugs, and runs in the
-browser too. A single node has been measured against a single Apache Kafka node with
-Kafka's own performance tools. Prometheus metrics, health and readiness endpoints, a web
-console, a container image, a compose file and Kubernetes manifests, each exercised in
-Linux CI (a rolling restart on a single-node kind cluster, not a production Kubernetes
-cluster; the job's first run stalled acknowledgements for over a minute, a peer-link bug
-since found and fixed: see [Limits](#limits-stated-plainly)). The broker advertises only
-what it implements, so a client finds out in the handshake.
-
-## Live demo
-
-**[ringlog.raunakj.wtf](https://ringlog.raunakj.wtf/)**
-runs the cluster simulator in your browser: the same Go code as `internal/sim`, built for
-WebAssembly and run in a Web Worker, not a recording; Vercel builds it from `vercel.json`
-on every push. Locally, after `scripts/wasm.sh`:
-`web/tools/assemble.sh .data/site && node web/test/serve.mjs .data/site`, then open
-`http://127.0.0.1:8137/ringlog/` (the server mimics Pages, prefix included).
-
+<a href="https://ringlog.raunakj.wtf/">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/demo-desktop-dark.jpg">
-  <img alt="The demo page: three brokers drawn as dials showing their committed logs, with messages in flight between them, a timeline and the fault controls" src="docs/img/demo-desktop-light.jpg" width="720">
+  <img alt="The demo page: three brokers drawn as dials showing their committed logs, with messages in flight between them, a timeline and the fault controls" src="docs/img/demo-desktop-light.jpg" width="860">
 </picture>
+</a>
 
-Pull a broker's plug, drag a broker away to cut its links, stall a clock, slow a disk, or
-add loss, duplicates and delay; plant one of the simulator's bugs and press **Finish and
-judge**. Four guided scenarios each plant a bug (or none) and break the cluster at set
-moments, and each flag the verdict lists (a few per broken invariant) has a button that
-rewinds the cluster to that moment. The address bar
-carries the seed, the planted bug and every input, so a copied link replays the same run,
-and the hash shown is the one `cmd/simreplay` prints for the same inputs natively.
-`scripts/web-e2e.sh` checks that in a headless browser: it plays each scenario and a
-script of manual clicks through the page, replays each exported run natively, and
-requires the same hash and verdict (`reports/web-e2e.json`).
+</div>
 
-<img alt="A caught violation: the planted ack-before-quorum bug breaks three invariants, and each flag has a button that rewinds the cluster to that moment" src="docs/img/demo-caught.jpg" width="720">
+## At a glance
 
-## Quickstart (about a minute)
+| | |
+|---|---|
+| **Real clients** | **@PASSED_ALL@ of 108** matrix cells pass: six unmodified Kafka clients and tools, 18 operations each, 0 failures |
+| **Simulated faults** | **@SIM_SEEDS@** seeded cluster runs with @SIM_FAULTS@ injected faults: **@SIM_VIOL@** invariant violations |
+| **Rolling restart** | **@K8S_ACKED@** records acknowledged on Kubernetes while every pod was replaced: **@K8S_LOST@** lost, @K8S_DUP@ duplicates |
+| **Wire codec** | All 203 Kafka message definitions, generated; @RT_PAIRS@ type and version pairs round-trip |
+| **Footprint** | One static binary on the Go standard library alone; a @IMG_MB@ MB container image, running as non-root |
+
+Each figure is read from a file under [`reports/`](reports), and the [full table](#results) says which.
+
+## What it does
+
+A broker that runs alone or as a cluster, serving 22 of Kafka's API keys ([`protocol/SUPPORTED.md`](protocol/SUPPORTED.md)).
+
+| Area | Built |
+|---|---|
+| **Messaging** | Produce, long-poll fetch, idempotent produce, offset lookup |
+| **Consumer groups** | Classic rebalance protocol, durable committed offsets |
+| **Topics** | Create, describe, delete, per-topic configuration |
+| **Replication** | Raft, one group per partition plus one for metadata; `acks=all` is answered once a quorum holds the data durably; clients fail over by themselves |
+| **Operations** | Prometheus metrics, health and readiness endpoints, web console, container image, Compose file, Kubernetes manifests |
+| **Verification** | Deterministic cluster simulator with fault injection, a history checker and deliberately planted bugs, also running in the browser |
+
+Not built: transactions and fetch sessions. The [limits](#limits-stated-plainly) are listed in full.
+
+## Try to break it
+
+**[ringlog.raunakj.wtf](https://ringlog.raunakj.wtf/)** runs the cluster simulator in your browser: the same Go code as
+`internal/sim`, compiled to WebAssembly and run in a Web Worker, not a recording.
+
+Pull a broker's plug, drag a broker away to cut its links, stall a clock, slow a disk, or add loss, duplicates and
+delay. Plant one of the simulator's bugs and press **Finish and judge**. Every violation has a button that rewinds the
+cluster to the moment it happened, and the address bar carries the seed and every input, so a copied link replays the
+same run with the same hash as the native build.
+
+<div align="center">
+<img alt="A caught violation: the planted ack-before-quorum bug breaks three invariants, and each flag has a button that rewinds the cluster to that moment" src="docs/img/demo-caught.jpg" width="760">
+</div>
+
+## Quickstart
 
 Needs Go 1.27.5 or newer (the version in `go.mod`). Nothing else: the broker has no dependencies outside the standard
 library.
@@ -128,7 +135,70 @@ clients run inside the same network (as the CI jobs' test client does). Kubernet
 derives each node's id from its pod's ordinal; readiness (`/readyz`) means every Raft
 group on the node has a known leader, which is what a rolling restart waits for.
 
-## Results so far
+## Architecture
+
+```mermaid
+flowchart TB
+    clients["Kafka clients · admin HTTP · web console"] --> server
+    browser["Browser demo (WebAssembly)"] --> sim
+    subgraph hosts["Two hosts, one core"]
+        direction LR
+        server["<b>internal/server</b><br/>sockets, files, clock"]
+        sim["<b>internal/sim</b><br/>seeded virtual world"]
+    end
+    server --> core
+    sim --> core
+    core["<b>internal/core</b><br/>single-threaded state machine: events in, outputs out<br/>topics · partitions · Raft · consumer groups"]
+    core --> kmsg["<b>kmsg</b><br/>generated codec"]
+    core --> record["<b>internal/record</b><br/>record batches"]
+    core --> storage["<b>internal/storage</b><br/>segmented log"]
+    storage --> disk[("real disk or MemFS")]
+```
+
+- **The core is deterministic.** It never reads a clock, opens a socket, starts a
+  goroutine or iterates a map where order could matter. Time arrives on events, the disk
+  is an interface, randomness is a seeded generator. `internal/detlint` enforces this
+  statically and a seeded test checks it dynamically.
+- **The codec is generated** by `cmd/kgen` from Kafka's 203 JSON message definitions
+  (vendored unmodified, Apache-2.0). No message codec is written by hand, including
+  Ringlog's own metadata records.
+- **Storage** keeps record batches exactly as produced, in Kafka's own segment and index
+  formats, with CRC-32C checked on write and on recovery, group commit, and recovery that
+  cuts a torn tail and nothing else.
+- **Replication** is Raft, one group per partition plus one for metadata, with the
+  partition's own log as the Raft log: entries are the record batches, and a new leader's
+  no-op is a zero-width epoch marker, so offsets stay exactly what Kafka's would be.
+- **The simulator** (`internal/sim`) runs N cores on N simulated disks from one seed, and
+  is held to the same no-clock, no-goroutine, no-map-order rules as the core. A session
+  driven by hand is a pure function of its seed and the list of calls that changed it, so
+  the browser build can be checked against the native one call by call.
+- **The admin listener** reads the core without locks: an HTTP handler posts a closure to
+  the loop that owns the core, which runs it between two events.
+- **Groups and offsets** are records in `__consumer_offsets`, in Kafka's own formats, and
+  the idempotent producer's memory is derived from the partition log itself, so both
+  survive a restart for the same reason the records do.
+
+[`docs/DESIGN.md`](docs/DESIGN.md) is the full design. [`docs/BUILD_NOTES.md`](docs/BUILD_NOTES.md)
+records what went wrong during the build and how each problem was found.
+
+## How it was built, and why you can check it
+
+Ringlog was built by its owner directing AI coding agents
+(Anthropic's Claude, through Claude Code); the code was not typed by
+hand. What stands behind it is outside verification, not trust in
+the author: every client test must pass against real Apache Kafka before it counts
+against Ringlog; the wire codec is generated from Apache Kafka's own message
+definitions and checked against bytes recorded from real clients talking to real Kafka;
+Kafka's own `kafka-dump-log` reads the files Ringlog writes; and each correctness
+checker (codec round trip, storage recovery, crash durability, determinism, exactly-once
+produce, committed offsets) has a deliberately broken variant that it is shown to catch.
+
+## Results
+
+Every number below is produced by a script in this repository and stored in a file under
+`reports/`; the footnote names the file and key. Numbers come from one shared Windows
+laptop or, where a row says so, Linux CI (see each report's `meta` block); outside the head-to-head section further
+down, none of them is a performance claim.
 
 > **About the IDs below.** The commit IDs and CI run numbers quoted here, in `reports/` and in `docs/`
 > belong to the project's original repository. It was lost, and this one was rebuilt from a local copy
@@ -136,10 +206,10 @@ group on the node has a known leader, which is what a rolling restart waits for.
 > [This repository's own CI runs](https://github.com/raunak0400/ringlog/actions/workflows/ci.yml)
 > are the ones that can be checked.
 
-Every number below is produced by a script in this repository and stored in a file under
-`reports/`; the footnote names the file and key. Numbers come from one shared Windows
-laptop or, where a row says so, Linux CI (see each report's `meta` block); outside the head-to-head section further
-down, none of them is a performance claim.
+<details>
+<summary><b>Full results table: every claim, its numbers and the commit it was measured at</b></summary>
+
+<br>
 
 | What | Result | Commit |
 |---|---|---|
@@ -168,6 +238,13 @@ down, none of them is a performance claim.
 | **Rolling restart on Kubernetes (Linux CI)**: the 3-replica StatefulSet of `deploy/k8s/ringlog.yaml` on a single-node kind cluster (Kubernetes @K8S_KUBE@) inside a 2-CPU CI runner; `kubectl rollout restart`, each pod replaced only once the previous one passed `/readyz`, under the same franz-go client running in a pod (`acks=all`, idempotent, consuming in a group, 100 records/s) | all @K8S_RESTARTED@ pods replaced; @K8S_ACKED@ records acknowledged, @K8S_LOST@ lost, @K8S_DUP@ duplicates, @K8S_UNKNOWN@ sends with unknown outcome, longest wait between two acknowledgements @K8S_GAP@ ms. Over all @K8S_RUNS@ recorded runs of this job: 0 lost, 0 duplicates, but in the first, acknowledgements stopped for @STALL_GAP_MS@ ms while the pods were replaced (a real stall; its cause, peer links that kept a replaced pod's vanished address, was found and fixed: in the @K8S_NEW_COUNT@ runs of the fixed build the longest gap was @K8S_NEW_MAX_GAP@ ms, in @STALL_AFTER_REPS@ repetitions of it in a separate workflow @STALL_AFTER_MAX_GAP_MS@ ms, and a run now fails past @GAP_BOUND_S@ s; see the limits) [25] [26] | `@M5_SHA@` |
 | **The simulator in the browser (gate G6)**: the same Go code built for WebAssembly, driven through its JavaScript API under Node | @WASM_SAME@ of @WASM_RUNS@ scripted runs (manual crashes, partitions, stalled clocks, slow disks, a planted bug; two of them whole profile runs whose hashes were pinned before the browser build existed) give the same result for every call as the native build; @WASM_MB@ MB, @WASM_GZ_MB@ MB gzipped. On Linux in CI: @WASM_CI_SAME@ of @WASM_CI_RUNS@ the same [21] | @AT_WASM@; CI: `@M5_SHA@` |
 | The quickstart above, run by a script that takes the commands from this file | @QS_COMMANDS@ commands, one node then three, all succeeded in @QS_SECONDS@ s on a fresh clone; on Linux in CI, exactly as written: @QS_CI_COMMANDS@ commands in @QS_CI_SECONDS@ s [22] | `@QS_COMMIT@`; CI: `@M5_SHA@` |
+
+</details>
+
+<details>
+<summary><b>Footnotes: which report file and key each number comes from</b></summary>
+
+<br>
 
 The last column is the commit each report was made at (its `meta.git_commit`, or for CI the
 commit the workflow ran). The core, codec, storage and simulator reports were not re-run
@@ -201,6 +278,13 @@ none of them runs.
 25. `reports/kubernetes-rolling-ci.json`, `rolling.facts` (`scripts/ci-k8s-rolling.sh`, the `kubernetes` job of the same run; the client is `rl-smoke rolling`, `matrix/smoke/main.go`, started by `deploy/k8s/rolling-test-job.yaml`). The client decides the verdict: every acknowledged record must be in the log exactly once, read back independently at the end. `kubectl rollout restart` replaces the pods with the same image, so this is a restart, not a version upgrade, and kind runs every "node" in one container on one machine. Every recorded run of the job is committed, the latest as that file and the others as `reports/kubernetes-rolling-ci-<run>.json`; all @K8S_RUNS@ passed with 0 lost and 0 duplicates. @K8S_OLD_COUNT@ ran the old peer links, with no bound on the gap between acknowledgements, which is how the stalled one passed: @K8S_OLD_LIST@. The other @K8S_NEW_COUNT@ ran the fixed peer links (`38fbe41`) with the client failing a run whose gap exceeds `-max-gap` (`rolling.facts.max_gap_ms`, @GAP_BOUND_S@ s in the Job, derived in `docs/DESIGN.md` 10.2): @K8S_NEW_LIST@. (Run, commit and `longest_gap_between_acks_ms` for each.) The stalled run is `reports/@STALL_REPORT@.json`, the job's first execution: `acks_per_10s` [@STALL_BUCKETS@], all @STALL_ACKED@ records eventually acknowledged.
 26. The stall's investigation (`docs/BUILD_NOTES.md` 26): `reports/kubernetes-stall-before-*.json` (CI runs @STALL_BEFORE_RUNS@: the unfixed broker of `99a2d9e`, which only adds diagnostics) and `reports/kubernetes-stall-after-*.json` (runs @STALL_AFTER_RUNS@: the fixed broker), each a run of `.github/workflows/k8s-stall.yml` repeating the rolling restart on fresh StatefulSets, turned into a report by `scripts/k8s-stall-report.sh`. Keys: `evidence.repetitions`, `evidence.stalled` (longest gap over `evidence.bound_ms`), `evidence.max_longest_gap_ms`, `evidence.reps_with_a_link_kept_over_1s_after_its_peer_closed`, `evidence.longest_kept_after_peer_closed_s`, `evidence.reps[*].seconds_between_replacements`. Before: @STALL_BEFORE_REPS@ repetitions, @STALL_BEFORE_STALLED@ over the bound, longest gap @STALL_BEFORE_MAX_GAP_MS@ ms, and in @STALL_BEFORE_KEPT@ of them a broker kept a peer link up to @STALL_BEFORE_KEPT_MAX_S@ s after the far end had closed it; @STALL_BEFORE_SLOW_STEPS@ of @STALL_BEFORE_STEPS@ steps of the rollout (one pod's deletion to the next) took 10 s or more, up to @STALL_BEFORE_STEP_S@ s. After: @STALL_AFTER_REPS@ repetitions, @STALL_AFTER_STALLED@ over the bound, longest gap @STALL_AFTER_MAX_GAP_MS@ ms, @STALL_AFTER_KEPT@ with such a link, @STALL_AFTER_SLOW_STEPS@ of @STALL_AFTER_STEPS@ steps 10 s or more (@STALL_AFTER_STEP_S@ s, a slow container start according to the pod watch in `docs/BUILD_NOTES.md` 26); @STALL_AFTER_LOST@ acknowledged records lost, @STALL_AFTER_DUP@ duplicates. The laptop reproduction is `TestRollingRestartWhenReplacedPeersVanish` (`internal/server/peers_test.go`).
 
+</details>
+
+<details>
+<summary><b>Planted bugs: how often the checker catches each one, including the ones it rarely or never does</b></summary>
+
+<br>
+
 Planted bugs: how often a checker invariant fired over the first @PLANT_SEEDS@ seeds of
 each profile (the same seeds the campaign uses), and which invariants. A run that only
 failed to converge is not counted as a detection. Invariants: 1 no acknowledged record
@@ -226,7 +310,12 @@ Some rows are low and are left in, because a table in which every planted bug sc
   is what keeps that true when a clock cannot be trusted, and a stalled clock plus a
   client that reads from every node is what it took to show it.
 
-### Head to head with Apache Kafka (gate G4)
+</details>
+
+<details>
+<summary><b>Head to head with Apache Kafka, single node</b></summary>
+
+<br>
 
 One node against one node on the development laptop, driven by Kafka's own
 `kafka-producer-perf-test`, `kafka-consumer-perf-test` and `kafka-e2e-latency` with
@@ -299,12 +388,21 @@ lowest and highest in brackets):
 Not attempted: zero-copy fetch (the consumer test gives no reason to), and the
 three-node comparison.
 
+</details>
+
+<details>
+<summary><b>Client compatibility matrix</b></summary>
+
+<br>
+
 The matrix as it stands (`pass (CI)`: the Kafka leg was proven in Linux CI, not on the laptop):
 
 @MATRIX_TABLE@
 
 What the broker serves is in [`protocol/SUPPORTED.md`](protocol/SUPPORTED.md), generated
 from the handler table.
+
+</details>
 
 ## Operating it
 
@@ -335,54 +433,11 @@ from the handler table.
   operation in production.
 - **The simulator in the browser**: `scripts/wasm.sh` builds it into `web/dist`, then
   serve `web/` (`python -m http.server -d web 8000`) and open the plain test page,
-  `http://localhost:8000/lab.html?seed=7&profile=manual-3` (the [live demo](#live-demo)
+  `http://localhost:8000/lab.html?seed=7&profile=manual-3` (the [live demo](#try-to-break-it)
   page is assembled and served as that section says). Step or run virtual time, crash nodes
   (losing or tearing unsynced writes), cut the network, stall a clock, slow a disk, switch
   on a planted bug, and ask for the verdict, which names the broken invariant and the
   events that led to it. The API is in [`web/API.md`](web/API.md).
-
-## How it is put together
-
-```
-     real clients, admin HTTP, console          simulator (native or WebAssembly)
-                 |                                   |
-   internal/server (sockets, files, clock)    seeded virtual world
-                 \                                   /
-                  +-------- internal/core ----------+
-                  |  one single-threaded state machine: events in, outputs out
-                  |  metadata log -> topics;  partitions -> log + epoch + high watermark
-                  |  nothing that writes is answered until a commit event completes it
-                  +----------+----------------------+
-                             |
-       kmsg (generated codec)   internal/record (batches)   internal/storage (segmented log)
-                                                             on storage.FS: real disk or MemFS
-```
-
-- **The core is deterministic.** It never reads a clock, opens a socket, starts a
-  goroutine or iterates a map where order could matter. Time arrives on events, the disk
-  is an interface, randomness is a seeded generator. `internal/detlint` enforces this
-  statically and a seeded test checks it dynamically.
-- **The codec is generated** by `cmd/kgen` from Kafka's 203 JSON message definitions
-  (vendored unmodified, Apache-2.0). No message codec is written by hand, including
-  Ringlog's own metadata records.
-- **Storage** keeps record batches exactly as produced, in Kafka's own segment and index
-  formats, with CRC-32C checked on write and on recovery, group commit, and recovery that
-  cuts a torn tail and nothing else.
-- **Replication** is Raft, one group per partition plus one for metadata, with the
-  partition's own log as the Raft log: entries are the record batches, and a new leader's
-  no-op is a zero-width epoch marker, so offsets stay exactly what Kafka's would be.
-- **The simulator** (`internal/sim`) runs N cores on N simulated disks from one seed, and
-  is held to the same no-clock, no-goroutine, no-map-order rules as the core. A session
-  driven by hand is a pure function of its seed and the list of calls that changed it, so
-  the browser build can be checked against the native one call by call.
-- **The admin listener** reads the core without locks: an HTTP handler posts a closure to
-  the loop that owns the core, which runs it between two events.
-- **Groups and offsets** are records in `__consumer_offsets`, in Kafka's own formats, and
-  the idempotent producer's memory is derived from the partition log itself, so both
-  survive a restart for the same reason the records do.
-
-[`docs/DESIGN.md`](docs/DESIGN.md) is the full design. [`docs/BUILD_NOTES.md`](docs/BUILD_NOTES.md)
-records what went wrong during the build and how each problem was found.
 
 ## Limits, stated plainly
 
@@ -462,7 +517,22 @@ the container jobs; they need Docker (and kind and kubectl for the last).
 
 Large downloads go under `$RINGLOG_DATA` (default `.data/`, git-ignored).
 
-## Licence
+## Repository layout
+
+| Path | What is there |
+|---|---|
+| [`cmd/`](cmd) | The broker, the codec generator, the simulator replayer and the WebAssembly build |
+| [`internal/`](internal) | Deterministic core, server, storage, record format, simulator and its tools |
+| [`kmsg/`](kmsg) | Generated Kafka wire codec |
+| [`protocol/`](protocol) | Vendored Kafka message definitions, recorded client traffic, supported APIs |
+| [`matrix/`](matrix) | The client compatibility matrix and its runner |
+| [`web/`](web) | The browser demo |
+| [`reports/`](reports) | The evidence behind every number above |
+| [`deploy/`](deploy), [`scripts/`](scripts) | Compose and Kubernetes files; every command used in this README |
+
+## Licence and author
 
 [MIT](LICENSE). Kafka's message definitions under `protocol/definitions/` are Apache-2.0; see
-`THIRD_PARTY.md`.
+[`THIRD_PARTY.md`](THIRD_PARTY.md).
+
+Built by **Raunak Kumar Jha** · [@raunak0400](https://github.com/raunak0400) · [raunakj.wtf](https://www.raunakj.wtf/)
