@@ -1,8 +1,7 @@
-# The live demo (web/index.html) on GitHub Pages: build the simulator for the browser,
-# assemble the static site and upload it as the Pages artifact. The site is only
-# deployed while the repository is public (Pages needs that on a free plan); while it
-# is private the build job still runs, so the site is known to build, and the deploy
-# job is skipped.
+# Checks that the demo site (web/index.html) builds: compile the simulator to
+# WebAssembly, assemble the static site and upload it as an artifact. Vercel
+# deploys the live site (vercel.json). The GitHub Pages deploy job below runs only
+# if the repository variable DEPLOY_PAGES is "true" and Pages is enabled.
 name: pages
 
 on:
@@ -46,7 +45,7 @@ jobs:
 
   deploy:
     needs: build
-    if: github.event.repository.private == false
+    if: vars.DEPLOY_PAGES == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
