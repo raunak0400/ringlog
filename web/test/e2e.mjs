@@ -67,6 +67,9 @@ async function newPage(label) {
 async function load(page, url = BASE) {
   await page.goto(url);
   await page.waitForSelector("#loader.gone", { timeout: 120000 });
+  // the controls are in the lab, one screen below the opening (a shared link opens there)
+  if (await page.locator("#enter").isVisible()) await page.locator("#enter").click();
+  await page.waitForSelector("body.at-lab", { timeout: 10000 });
 }
 
 async function readOutcome(page) {
@@ -182,10 +185,10 @@ try {
   await playUntil(page, 700);
   await nodeMenu(page, 4, '[data-stall="800"]');
   // pull node 1 away from the others: the drag cuts it off. A retried Playwright click
-  // (the menu is still animating in) can leave the page scrolled, so scroll back first:
+  // (the menu is still animating in) can leave the page scrolled, so go back to the lab:
   // the drag is made with the mouse at coordinates, which must be on screen.
-  await page.evaluate(() => window.scrollTo(0, 0));
-  await page.waitForTimeout(100);
+  await page.evaluate(() => document.getElementById("lab").scrollIntoView({ behavior: "instant" }));
+  await page.waitForTimeout(400);
   const box = await page.locator('#hits button[data-node="1"]').boundingBox();
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await page.mouse.down();

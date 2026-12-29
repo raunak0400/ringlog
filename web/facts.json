@@ -74,37 +74,227 @@
     "ack-before-quorum": {
       "seeds": 2000,
       "caught": 1795,
+      "invariants": [
+        "1",
+        "2",
+        "3"
+      ],
       "source": "reports/sim.json: planted_bugs.bugs[planted_bug=ack-before-quorum]"
     },
     "ack-before-sync": {
       "seeds": 2000,
       "caught": 1000,
+      "invariants": [
+        "1",
+        "2",
+        "3",
+        "4",
+        "6",
+        "7",
+        "8"
+      ],
       "source": "reports/sim.json: planted_bugs.bugs[planted_bug=ack-before-sync]"
     },
     "no-term-check": {
       "seeds": 2000,
       "caught": 122,
+      "invariants": [
+        "1",
+        "2",
+        "3",
+        "4",
+        "6",
+        "8"
+      ],
       "source": "reports/sim.json: planted_bugs.bugs[planted_bug=no-term-check]"
     },
     "no-dedup": {
       "seeds": 2000,
       "caught": 1940,
+      "invariants": [
+        "3"
+      ],
       "source": "reports/sim.json: planted_bugs.bugs[planted_bug=no-dedup]"
     },
     "commit-old-term": {
       "seeds": 2000,
       "caught": 0,
+      "invariants": [],
       "source": "reports/sim.json: planted_bugs.bugs[planted_bug=commit-old-term]"
     },
     "vote-any-log": {
       "seeds": 2000,
       "caught": 1200,
+      "invariants": [
+        "1",
+        "2",
+        "3",
+        "4",
+        "6",
+        "8"
+      ],
       "source": "reports/sim.json: planted_bugs.bugs[planted_bug=vote-any-log]"
     },
     "no-read-barrier": {
       "seeds": 2000,
       "caught": 104,
+      "invariants": [
+        "4"
+      ],
       "source": "reports/sim.json: planted_bugs.bugs[planted_bug=no-read-barrier]"
     }
+  },
+  "matrix": {
+    "clients": [
+      "confluent-kafka-python",
+      "franz-go",
+      "java-tools",
+      "kafka-python",
+      "kafkajs",
+      "sarama"
+    ],
+    "operations": [
+      "commit-resume",
+      "failover-produce",
+      "fetch-earliest",
+      "fetch-latest",
+      "fetch-offset",
+      "group-rebalance",
+      "idempotent-produce",
+      "offset-for-timestamp",
+      "produce-acks-0",
+      "produce-acks-1",
+      "produce-acks-all",
+      "produce-gzip",
+      "produce-lz4",
+      "produce-snappy",
+      "produce-zstd",
+      "topic-create",
+      "topic-delete",
+      "topic-describe"
+    ],
+    "cells": {
+      "confluent-kafka-python": [
+        "passed",
+        "passed_kafka_leg_proven_in_linux_ci",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed_kafka_leg_proven_in_linux_ci",
+        "passed"
+      ],
+      "franz-go": [
+        "passed",
+        "passed_kafka_leg_proven_in_linux_ci",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed_kafka_leg_proven_in_linux_ci",
+        "passed"
+      ],
+      "java-tools": [
+        "passed",
+        "passed_kafka_leg_proven_in_linux_ci",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed_kafka_leg_proven_in_linux_ci",
+        "passed"
+      ],
+      "kafka-python": [
+        "passed",
+        "passed_kafka_leg_proven_in_linux_ci",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed_kafka_leg_proven_in_linux_ci",
+        "passed"
+      ],
+      "kafkajs": [
+        "passed",
+        "passed_kafka_leg_proven_in_linux_ci",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "not_applicable",
+        "not_applicable",
+        "not_applicable",
+        "passed",
+        "passed_kafka_leg_proven_in_linux_ci",
+        "passed"
+      ],
+      "sarama": [
+        "passed",
+        "passed_kafka_leg_proven_in_linux_ci",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed_kafka_leg_proven_in_linux_ci",
+        "passed"
+      ]
+    },
+    "source": "reports/matrix.json: cells"
   }
 }

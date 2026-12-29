@@ -15,7 +15,7 @@ const root = path.resolve(dir);
 const port = Number(portArg || 8137);
 const prefix = prefixArg || "/ringlog/";
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8", ".json": "application/json", ".wasm": "application/wasm", ".svg": "image/svg+xml", ".png": "image/png" };
+  ".css": "text/css; charset=utf-8", ".json": "application/json", ".wasm": "application/wasm", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".mp4": "video/mp4", ".ico": "image/x-icon", ".webmanifest": "application/manifest+json" };
 const gzCache = new Map();
 
 const server = http.createServer((req, res) => {
@@ -35,6 +35,16 @@ const server = http.createServer((req, res) => {
     if (!gzCache.has(key)) gzCache.set(key, zlib.gzipSync(body, { level: 6 }));
     body = gzCache.get(key);
     headers["Content-Encoding"] = "gzip";
+  }
+  const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || "");
+  if (range && !headers["Content-Encoding"] && (range[1] || range[2])) {
+    const size = body.length;
+    const from = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
+    const to = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
+    if (from <= to) {
+      res.writeHead(206, { ...headers, "Accept-Ranges": "bytes", "Content-Range": `bytes ${from}-${to}/${size}`, "Content-Length": to - from + 1 });
+      return res.end(req.method === "HEAD" ? undefined : body.subarray(from, to + 1));
+    }
   }
   headers["Content-Length"] = body.length;
   res.writeHead(200, headers);

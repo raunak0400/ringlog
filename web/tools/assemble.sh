@@ -14,9 +14,11 @@ for f in web/dist/sim.wasm web/dist/wasm_exec.js; do
   [ -f "$f" ] || { echo "assemble: $f is missing; run scripts/wasm.sh first" >&2; exit 1; }
 done
 rm -rf "$OUT"
-mkdir -p "$OUT/app" "$OUT/dist"
+mkdir -p "$OUT/app" "$OUT/dist" "$OUT/media"
 cp web/index.html web/lab.html web/sim.js "$OUT/"
-cp web/app/*.js web/app/*.css web/app/*.svg "$OUT/app/"
+cp web/media/* "$OUT/media/"
+cp web/favicon.ico web/site.webmanifest "$OUT/"
+cp web/app/*.js web/app/*.css web/app/*.svg web/app/*.png "$OUT/app/"
 cp web/dist/sim.wasm web/dist/wasm_exec.js "$OUT/dist/"
 # The facts the page shows, read from reports/*.json now, not copied by hand.
 node web/tools/facts.mjs --out "$OUT/facts.json"

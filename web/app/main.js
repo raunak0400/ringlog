@@ -2,7 +2,8 @@
 // what it returns. Nothing on the stage is scripted animation of a pretend cluster:
 // every frame is a `state` and the `events` delivered since the last one.
 import { Engine } from "./engine.js";
-import { Scene } from "./scene.js";
+import { Scene3D } from "./scene3d.js";
+import { renderProof, describePlants } from "./proof.js";
 import { Timeline } from "./timeline.js";
 import { LogView, Feed, Ops } from "./panels.js";
 import { renderVerdict, INVARIANTS } from "./verdict.js";
@@ -36,18 +37,35 @@ const app = {
   engine: null, profiles: [], plants: [], facts: null,
   run: null, playing: false, speed: DEFAULT_SPEED, frames: [], simNow: 0, dispNow: 0,
   st: null, inflight: null, scenario: null, hold: 0, peek: null, plugMode: "power", focus: "sim-data-0",
-  ticks: 0, lastURL: "", urlTimer: 0, verdictOpen: false,
+  ticks: 0, lastURL: "", urlTimer: 0, verdictOpen: false, onScreen: true,
+  tourBeat: -1, held: false,
 };
 
 // ------------------------------------------------------------------ setup
 const stage = $("stage");
-const scene = new Scene($("scene"), $("hits"), {
+const scene = await makeScene({
   menu: (id, byKey) => openMenu(id, byKey),
   plug: (id) => crash(id, app.plugMode),
   isolate: (id) => doInput("partition", { nodes: [id], one_way: $("oneway").checked }),
   shake: () => { stage.classList.remove("shake"); void stage.offsetWidth; stage.classList.add("shake"); },
   background: () => closeMenu(),
 });
+
+// The 3D stage, or the flat one where WebGL2 is not available.
+async function makeScene(cb) {
+  try {
+    return new Scene3D($("scene"), $("hits"), cb);
+  } catch (e) {
+    console.info(`3D stage unavailable, drawing the flat one: ${e.message}`);
+    document.documentElement.classList.add("flat");
+    document.querySelector(".lab3")?.remove();
+    // a canvas keeps the first kind of context asked of it
+    const fresh = $("scene").cloneNode();
+    $("scene").replaceWith(fresh);
+    const { Scene } = await import("./scene.js");
+    return new Scene(fresh, $("hits"), cb);
+  }
+}
 const timeline = new Timeline($("timeline"), $("tltip"), (m) => {
   if (m.event) peek(m.event, m.label);
 });
@@ -72,6 +90,11 @@ async function boot() {
   buildScenarioCards();
   arrive();
   wireControls();
+  wireTour();
+  wireProof();
+  wireHero();
+  wireFilm();
+  new IntersectionObserver((es) => { app.onScreen = es[0].isIntersecting; }).observe($("console"));
   app.engine = new Engine();
   app.engine.onfatal = (e) => fail(e);
   app.engine.onprogress = (p) => {
@@ -90,7 +113,7 @@ async function boot() {
   };
   const [facts, manifest] = await Promise.all([getJSON("facts.json"), getJSON("dist/manifest.json")]);
   app.facts = facts;
-  renderFacts();
+  renderProof(facts);
   revealFacts();
   const total = (manifest && manifest.wasm_bytes) || (facts && facts.facts.wasm_bytes.value) || 0;
   let loaded;
@@ -102,14 +125,18 @@ async function boot() {
   app.profiles = loaded.profiles;
   app.plants = loaded.plants;
   fillSelects();
+  describePlants(app.plants);
   const shared = await readFragment(location.hash).catch((e) => { toast("Could not read the shared run: " + e.message, true, 5000); return null; });
   if (shared) {
+    engage();
+    toConsole();
     await startRun({ ...shared, autoplay: false, shared: true });
   } else {
-    await startRun({ seed: "7", profile: "manual-3", plant: "", autoplay: !reduced() });
-    scene.hintUntil = performance.now() + 16000;
+    // a little history first, so the towers have something to show
+    await startRun({ seed: "7", profile: "manual-3", plant: "", autoplay: !reduced(), warm: reduced() ? 0 : 650 });
   }
   $("loader").classList.add("gone");
+  scene.assemble?.();
   requestAnimationFrame(loop);
 }
 
@@ -129,7 +156,7 @@ function fail(e) {
 }
 
 // ------------------------------------------------------------------ runs
-async function startRun({ seed, profile, plant, inputs = [], autoplay = true, scenario = null, shared = false, focus }) {
+async function startRun({ seed, profile, plant, inputs = [], autoplay = true, scenario = null, shared = false, focus, warm = 0 }) {
   closeMenu();
   hideVerdict();
   endPeek(false);
@@ -161,6 +188,15 @@ async function startRun({ seed, profile, plant, inputs = [], autoplay = true, sc
   buildSplit();
   renderRunId();
   frame(r.frame, true);
+  if (warm) {
+    try {
+      const w = await call("tick", { ms: warm, view: view(true) });
+      app.run.runSum += warm;
+      frame(w.frame, true);
+    } catch (e) {
+      toast(e.message, true, 5000);
+    }
+  }
   if (inputs.length) {
     $("loader").classList.remove("gone");
     try {
@@ -209,13 +245,14 @@ function view(force) {
   const v = {};
   if (force || tab === "ops" || app.ticks % 4 === 0) v.ops = true;
   if (force || (tab === "logs" && app.ticks % 2 === 0)) v.logs = { group: app.focus, window: logWindow() };
+  if (force || app.ticks % 5 === 0) v.rings = { group: app.focus };
   return v;
 }
 const logWindow = () => (innerWidth < 560 ? 24 : 40);
 
 // A frame from the worker: its events become travelling drops now; its state is
 // applied when the stage's clock reaches it.
-function frame(f, instant = false) {
+function frame(f, instant = false, yours = false) {
   if (!f) return;
   const st = f.state;
   app.simNow = st.now_ms;
@@ -228,10 +265,14 @@ function frame(f, instant = false) {
   if (f.ops) { ops.push(f.ops); scene.clientKinds = ops.kinds(); }
   if (f.verdict) liveFlags(f.verdict);
   if (f.logs) app.pendingLogs = f.logs;
+  if (f.rings) scene.setRings?.(f.rings);
   if (instant || reduced()) {
     app.frames = [];
     app.dispNow = app.simNow;
     apply(st, !instant);
+  } else if (yours) {
+    app.frames = [];
+    apply(st);
   } else {
     app.frames.push(st);
   }
@@ -253,9 +294,20 @@ function apply(st, fx = true) {
   $("vsub").textContent = `${fmt(st.events)} events · ${st.messages_in_flight} in flight`;
   $("hash").textContent = st.hash;
   if (app.pendingLogs) { logs.render(app.pendingLogs, st); app.pendingLogs = null; }
-  ops.render(st);
+  if (activeTab() === "ops") ops.render(st);
   syncNetwork(st);
   if (st.nodes) fillFocus(st);
+  tourFigures(st);
+  telemetry(st);
+  holdForTail(st);
+}
+
+// The tour's third caption is about uncommitted records, which last only
+// moments: stop on a real one while that caption is being read.
+function holdForTail(st) {
+  if (app.tourBeat !== 2 || app.held || !app.playing) return;
+  const tail = st.nodes.some((n) => n.up && (n.groups || []).some((g) => g.name === app.focus && g.role === "leader" && g.log_end > g.high_watermark));
+  if (tail) { app.held = true; $("tourHeld").hidden = false; }
 }
 
 function liveFlags(v) {
@@ -278,6 +330,11 @@ function loop(t) {
   lastT = t;
   const sp = SPEEDS[app.speed];
   const lagV = sp.vms * LAG_S;
+  if (app.held) {
+    // the stage and the simulation both wait; drawing goes on
+    scene.draw(app.dispNow, dt);
+    return;
+  }
   if (reduced()) app.dispNow = app.simNow;
   else if (app.playing && !app.hold) app.dispNow += (dt * sp.vms) / 1000;
   else app.dispNow += Math.max((dt * sp.vms) / 1000, (app.simNow - app.dispNow) * Math.min(1, dt / 160));
@@ -289,12 +346,12 @@ function loop(t) {
   scene.draw(app.dispNow, dt);
   timeline.now = Math.max(app.simNow, timeline.now);
   timeline.disp = app.peek ? app.dispNow : app.dispNow;
-  timeline.draw(scene.col, scene.fontMono);
-  if (t - (loop.feedT || 0) > 250) { loop.feedT = t; if (activeTab() === "events") feed.render(); if (activeTab() === "ops") ops.render(app.st); }
+  if (app.onScreen && !document.body.matches(".at-hero, .at-tour")) timeline.draw(scene.col, scene.fontMono);
+  if (app.onScreen && t - (loop.feedT || 0) > 250) { loop.feedT = t; if (activeTab() === "events") feed.render(); if (activeTab() === "ops") ops.render(app.st); }
 }
 
 function pump(lagV) {
-  if (!app.run || app.inflight || app.peek || app.run.finished || app.hold) return;
+  if (!app.run || app.inflight || app.peek || app.run.finished || app.hold || !app.onScreen) return;
   const sc = app.scenario;
   const next = sc && !sc.done ? sc.def.steps[sc.step] : null;
   if (next && next.at <= app.run.runSum) { scenarioStep(); return; }
@@ -314,7 +371,7 @@ async function tick(ms, step) {
   try {
     const r = await call("tick", step ? { step, view: view() } : { ms, view: view() });
     if (!step) app.run.runSum += ms;
-    frame(r.frame);
+    frame(r.frame, false, !!step);
   } catch (e) {
     setPlaying(false);
     toast(e.message, true, 5000);
@@ -346,6 +403,7 @@ function describeInput(op, a = {}) {
 
 async function doInput(op, args, quiet = false) {
   if (!app.run) return null;
+  engage();
   if (app.run.finished) { toast("This run has been judged. Start a new run to break something else."); return null; }
   if (app.peek) endPeek();
   await idle();
@@ -356,7 +414,7 @@ async function doInput(op, args, quiet = false) {
     feed.note(label, r.res.now_ms, undefined);
     if (op === "crash") { const nd = scene.nodes.get(args.node); if (nd) nd.downMode = CRASH_LABEL[args.mode]; }
     if (!quiet) toast(label.charAt(0).toUpperCase() + label.slice(1));
-    frame(r.frame, false);
+    frame(r.frame, false, true);
     scheduleURL();
     return r;
   } catch (e) {
@@ -416,9 +474,11 @@ function buildScenarioCards() {
 async function playScenario(def, plantOverride) {
   const d = plantOverride === undefined ? def : { ...def, plant: plantOverride, cleanOf: def.id };
   document.querySelectorAll(".scn").forEach((b) => b.classList.toggle("on", b.dataset.scn === def.id));
+  engage();
+  selectTab($("t-logs"));
+  toConsole();
   setSpeed(Math.max(app.speed, SCENARIO_SPEED) === 5 ? 5 : SCENARIO_SPEED);
   await startRun({ seed: d.seed, profile: d.profile, plant: d.plant, scenario: d, autoplay: true, focus: d.focus });
-  stage.scrollIntoView({ behavior: reduced() ? "auto" : "smooth", block: "nearest" });
 }
 
 async function scenarioStep() {
@@ -444,7 +504,7 @@ async function scenarioStep() {
 function setCaption(html, sc = app.scenario) {
   const el = $("caption");
   if (!html) {
-    html = `This is a live three-broker cluster, simulated in your browser. <b>Click a broker</b> to crash it, restart it or stop its clock; <b>pull its plug</b> out by dragging; <b>drag a broker away</b> to cut it off. Plant a bug under <b>Break it</b>, then press <b>Finish and judge</b>.`;
+    html = `<b>Click a tower</b> to crash it, restart it or stop its clock. <b>Drag its plug</b> out to cut the power, or <b>drag the tower away</b> to cut its links. Drag the floor to look around. Then press <b>Finish and judge</b>.`;
     sc = null;
   }
   const dots = sc ? `<div class="steps" aria-hidden="true">${sc.def.steps.map((_, i) => `<i class="${i < sc.step ? "done" : ""}"></i>`).join("")}</div>` : "";
@@ -527,6 +587,7 @@ async function peek(event, label) {
     scene.peeking = true;
     scene.parts = [];
     scene.update(p.state, false);
+    scene.setRings?.(p.rings, true);
     stage.classList.add("peeking");
     logs.render(p.logs, p.state, { still: true });
     feed.highlight(event);
@@ -554,12 +615,18 @@ function endPeek(restore = true) {
     scene.update(app.st, false);
     apply(app.st, false);
     if (app.peekReopen && app.run.verdict) showVerdict(app.run.verdict);
+    refreshLogs();
   }
   app.peekReopen = false;
 }
 
 // ------------------------------------------------------------------ node menu
 function openMenu(id, byKey = false) {
+  if (pinned() && !document.body.classList.contains("at-lab")) {
+    toConsole();
+    setTimeout(() => { if (document.body.classList.contains("at-lab")) openMenu(id, byKey); }, 800);
+    return;
+  }
   closeMenu();
   app.menuByKey = byKey;
   if (!app.st || app.peek) return;
@@ -587,12 +654,13 @@ function openMenu(id, byKey = false) {
       <button class="sbtn" data-stall="800">Clock 800 ms</button><button class="sbtn" data-stall="1500">Clock 1.5 s</button></div></div>`
     : `<div class="grp"><div class="btns"><button class="sbtn go" data-restart>Restart: recover from its disk</button></div></div>`}`;
   stage.appendChild(m);
-  const W = stage.clientWidth, H = stage.clientHeight;
-  const mw = Math.min(250, W - 20);
+  const free = scene.freeRect?.() || { x0: 0, y0: 0, x1: stage.clientWidth, y1: stage.clientHeight };
+  const W = free.x1, H = Math.max(free.y1, Math.min(stage.clientHeight, m.offsetHeight + 16));
+  const mw = Math.min(250, W - free.x0 - 20);
   m.style.width = mw + "px";
   let left = a.x + a.R + 14;
   if (left + mw > W - 8) left = a.x - a.R - 14 - mw;
-  if (left < 8) left = Math.max(8, Math.min(W - mw - 8, a.x - mw / 2));
+  if (left < free.x0 + 8) left = Math.max(free.x0 + 8, Math.min(W - mw - 8, a.x - mw / 2));
   const mh = m.offsetHeight;
   let top = Math.max(8, Math.min(H - mh - 8, a.y - mh / 2));
   m.style.left = left + "px";
@@ -670,7 +738,7 @@ function syncNetwork(st) {
   if (netBusy || !st.network) return;
   const n = st.network;
   for (const [id, v, suf] of [["drop", n.drop_pct, "%"], ["dup", n.dup_pct, "%"], ["delay", n.max_delay_ms, " ms"]]) {
-    if (document.activeElement !== $(id)) { $(id).value = v; $(id + "v").textContent = v + suf; }
+    if (document.activeElement !== $(id) && $(id + "v").textContent !== v + suf) { $(id).value = v; $(id + "v").textContent = v + suf; }
   }
 }
 
@@ -688,6 +756,7 @@ function wireControls() {
   $("newrun").addEventListener("click", () => {
     const seed = $("seed").value.trim() || String(Math.floor(Math.random() * 1e6));
     document.querySelectorAll(".scn").forEach((b) => b.classList.remove("on"));
+    engage();
     startRun({ seed, profile: $("profile").value, plant: $("plant").value });
   });
   $("focus").addEventListener("change", () => {
@@ -723,31 +792,21 @@ function wireControls() {
     document.documentElement.setAttribute("data-theme", next);
     try { localStorage.setItem("ringlog-theme", next); } catch { /* not saved */ }
     scene.readColors();
+    refreshLogs();
   });
   matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", () => scene.readColors());
-  // tabs
   const tabs = [...document.querySelectorAll('.tablist [role="tab"]')];
-  const select = (t) => {
-    for (const x of tabs) {
-      const on = x === t;
-      x.setAttribute("aria-selected", on);
-      x.tabIndex = on ? 0 : -1;
-      $(x.getAttribute("aria-controls")).hidden = !on;
-    }
-    if (t.id === "t-logs") refreshLogs();
-    if (t.id === "t-events") { feed.dirty = true; feed.render(); }
-    if (t.id === "t-ops") { ops.dirty = true; ops.render(app.st); }
-  };
   tabs.forEach((t, i) => {
-    t.addEventListener("click", () => select(t));
+    t.addEventListener("click", () => selectTab(t));
     t.addEventListener("keydown", (e) => {
       const d = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
-      if (d) { const n = tabs[(i + d + tabs.length) % tabs.length]; n.focus(); select(n); }
+      if (d) { const n = tabs[(i + d + tabs.length) % tabs.length]; n.focus(); selectTab(n); }
     });
   });
   document.addEventListener("keydown", (e) => {
-    if (e.target.closest("input, select, textarea") || e.ctrlKey || e.metaKey || e.altKey) return;
-    if (e.key === " " && !e.target.closest("button")) { e.preventDefault(); setPlaying(!app.playing); }
+    if ($("filmbox").open || e.target.closest("input, select, textarea, video") || e.ctrlKey || e.metaKey || e.altKey) return;
+    // further down the page the space bar scrolls, as it should
+    if (e.key === " " && !e.target.closest("button, [tabindex]") && onStage()) { e.preventDefault(); setPlaying(!app.playing); }
     else if (e.key === ".") step();
     else if (e.key === "Escape") { closeMenu(true); if (app.peek) endPeek(); else hideVerdict(); }
     else if (/^[1-6]$/.test(e.key)) setSpeed(Number(e.key) - 1);
@@ -762,8 +821,8 @@ function wireControls() {
 async function refreshLogs() {
   if (!app.run || app.inflight || app.peek) return;
   try {
-    const r = await call("look", { view: { logs: { group: app.focus, window: logWindow() } } }).catch(() => null);
-    if (r) { app.pendingLogs = r.frame.logs; logs.render(r.frame.logs, r.frame.state); app.pendingLogs = null; }
+    const r = await call("look", { view: { logs: { group: app.focus, window: logWindow() }, rings: { group: app.focus } } }).catch(() => null);
+    if (r) { scene.setRings?.(r.frame.rings); logs.render(r.frame.logs, r.frame.state); app.pendingLogs = null; }
   } catch { /* the next frame brings them */ }
 }
 
@@ -812,19 +871,161 @@ async function exportRun() {
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 
-// ------------------------------------------------------------------ facts
-function renderFacts() {
-  const f = app.facts && app.facts.facts;
-  if (!f) { $("facts").innerHTML = ""; return; }
-  const card = (val, what, src) => `<div class="fact"><b>${val}</b><span>${what}</span><small>${esc(src)}</small></div>`;
-  $("facts").innerHTML = [
-    card(fmt(f.sim_seeds.value), `seeds of the campaign over ${fmt(f.sim_profiles.value)} cluster profiles, with ${fmt(f.sim_faults.value)} faults injected and ${fmt(f.sim_operations.value)} client operations`, `${f.sim_seeds.source}; ${f.sim_faults.source}`),
-    card(fmt(f.sim_violations.value), `seeds with an invariant violation in that campaign, and ${fmt(f.sim_not_converged.value)} that did not converge after healing`, `${f.sim_violations.source}; ${f.sim_not_converged.source}`),
-    card(`${fmt(f.determinism_differing.value)} of ${fmt(f.determinism_pairs.value)}`, "(profile, seed) pairs whose two runs differed: same seed, same hash, same disk bytes", `${f.determinism_differing.source}`),
-    card(`${fmt(f.wasm_runs_same.value)} of ${fmt(f.wasm_runs.value)}`, "scripted runs where this WebAssembly build gave the same result for every call as the native build", `${f.wasm_runs_same.source}`),
-    card(`${fmt(f.matrix_passed.value)} of ${fmt(f.matrix_total.value)}`, `client-matrix cells passed by ${fmt(f.matrix_clients.value)} unmodified Kafka clients and tools, each also against real Apache Kafka; ${fmt(f.matrix_failed.value)} failed, ${fmt(f.matrix_not_applicable.value)} not applicable`, `${f.matrix_passed.source}; ${f.matrix_clients.source}`),
-    card(`${(f.wasm_gzip_bytes.value / 1e6).toFixed(1)} MB`, `the simulator, gzipped (${(f.wasm_bytes.value / 1e6).toFixed(1)} MB unpacked): most of it the generated Kafka codec`, `${f.wasm_gzip_bytes.source}`),
-  ].join("");
+// ------------------------------------------------------------------ tabs
+function selectTab(t) {
+  for (const x of document.querySelectorAll('.tablist [role="tab"]')) {
+    const on = x === t;
+    x.setAttribute("aria-selected", on);
+    x.tabIndex = on ? 0 : -1;
+    $(x.getAttribute("aria-controls")).hidden = !on;
+  }
+  if (t.id === "t-logs") refreshLogs();
+  if (t.id === "t-events") { feed.dirty = true; feed.render(); }
+  if (t.id === "t-ops") { ops.dirty = true; ops.render(app.st); }
+}
+
+// ------------------------------------------------------------------ page
+// Once someone is playing, the headline makes room for the story of their run.
+function engage() { document.body.classList.add("engaged"); }
+
+// The stage is pinned on wide screens and the page scrolls through it: 0 the
+// opening, 1 the lab, 2..5 the tour. This must match the query in style.css.
+const PINNED = matchMedia("(min-width: 1180px) and (min-height: 620px)");
+const pinned = () => PINNED.matches && !document.documentElement.classList.contains("flat");
+const onStage = () => {
+  const r = stage.getBoundingClientRect();
+  return r.bottom > innerHeight * 0.6 && r.top < innerHeight * 0.4 && !document.body.classList.contains("at-tour");
+};
+
+function toConsole() {
+  const behavior = reduced() ? "auto" : "smooth";
+  if (pinned()) $("lab").scrollIntoView({ behavior, block: "start" });
+  else stage.scrollIntoView({ behavior, block: "nearest" });
+}
+
+function wireTour() {
+  const tour = $("tour"), world = $("world"), hero = document.querySelector(".hero");
+  let queued = false, hinted = false;
+  const update = () => {
+    queued = false;
+    const wide = pinned();
+    let p = 1;
+    if (wide) p = Math.max(0, Math.min(5, scrollY / $("lab").offsetHeight));
+    scene.setTour?.(p);
+    const state = !wide ? "at-lab" : p < 0.5 ? "at-hero" : p < 1.5 ? "at-lab" : "at-tour";
+    for (const c of ["at-hero", "at-lab", "at-tour"]) document.body.classList.toggle(c, c === state);
+    if (state !== "at-lab") closeMenu();
+    if (state === "at-lab" && !hinted) { hinted = true; scene.hintUntil = performance.now() + 14000; }
+    hero.style.setProperty("--p", wide ? Math.min(1, p).toFixed(3) : "0");
+    document.body.classList.toggle("past", world.getBoundingClientRect().bottom <= 66);
+    const beat = Math.round(p) - 2;
+    tour.querySelectorAll(".beat").forEach((el, i) => el.classList.toggle("now", !wide || i === beat));
+    app.tourBeat = wide ? beat : -1;
+    if (app.tourBeat !== 2 && app.held) { app.held = false; $("tourHeld").hidden = true; }
+  };
+  const queue = () => { if (!queued) { queued = true; requestAnimationFrame(update); } };
+  addEventListener("scroll", queue, { passive: true });
+  addEventListener("resize", () => { scene.resize?.(); queue(); });
+  // the headline's height frames the opening shot, and fonts arrive late
+  document.fonts?.ready.then(() => scene.resize?.());
+  document.fonts?.addEventListener?.("loadingdone", () => scene.resize?.());
+  update();
+}
+
+// ------------------------------------------------------------------ the opening
+function wireHero() {
+  $("enter").addEventListener("click", () => {
+    toConsole();
+    if (app.run && !app.run.finished) setPlaying(true);
+  });
+}
+
+function telemetry(st) {
+  let leader = 0, term = 0;
+  for (const n of st.nodes) for (const g of n.groups || []) {
+    if (g.name !== app.focus) continue;
+    term = Math.max(term, g.term);
+    if (n.up && g.role === "leader") leader = n.id;
+  }
+  const set = (id, v) => { const el = $(id); if (el.textContent !== v) el.textContent = v; };
+  set("tLeader", leader ? `Node ${leader}` : "electing");
+  set("tTerm", String(term));
+  set("tAcked", fmt((st.stats && st.stats.RecordsAcked) || 0));
+  set("tFlight", fmt(st.messages_in_flight));
+  set("tTime", `${fmt(Math.round(st.now_ms))} ms`);
+  set("tHash", st.hash);
+}
+
+// ------------------------------------------------------------------ the film
+function wireFilm() {
+  const inline = $("filmv"), big = $("filmbig"), box = $("filmbox"), screen = inline.closest(".screen");
+  const poster = (v) => { if (!v.poster) v.poster = v.dataset.poster; };
+  new IntersectionObserver((es, o) => { if (es[0].isIntersecting) { poster(inline); o.disconnect(); } }, { rootMargin: "900px" }).observe(screen);
+  $("filmplay").addEventListener("click", () => {
+    inline.controls = true;
+    inline.play().catch(() => toast("The film could not be played", true));
+    inline.focus({ preventScroll: true });
+  });
+  inline.addEventListener("play", () => screen.classList.add("playing"));
+  inline.addEventListener("ended", () => { screen.classList.remove("playing"); inline.controls = false; inline.load(); });
+
+  let resume = false;
+  $("watch").addEventListener("click", () => {
+    resume = app.playing;
+    setPlaying(false);
+    inline.pause();
+    document.documentElement.style.overflow = "hidden";
+    poster(big);
+    box.showModal();
+    big.play().catch(() => { /* the controls are there */ });
+  });
+  const shut = () => {
+    box.classList.remove("closing");
+    box.close();
+    document.documentElement.style.overflow = "";
+    if (resume) setPlaying(true);
+  };
+  const close = () => {
+    if (!box.open || box.classList.contains("closing")) return;
+    big.pause();
+    if (reduced()) return shut();
+    box.classList.add("closing");
+    box.addEventListener("animationend", shut, { once: true });
+  };
+  $("filmclose").addEventListener("click", close);
+  box.addEventListener("cancel", (e) => { e.preventDefault(); close(); });
+  box.addEventListener("click", (e) => { if (e.target === box) close(); });
+}
+
+// The live values quoted in the tour's captions.
+function tourFigures(st) {
+  const set = (id, v) => { const el = $(id); if (el && el.textContent !== String(v)) el.textContent = v; };
+  set("tourGroup", app.focus);
+  set("tourUnit", fmt(scene.unit || 1));
+  set("tourHash", st.hash);
+}
+
+function wireProof() {
+  document.addEventListener("click", async (e) => {
+    const t = e.target.closest("[data-play], [data-plant], [data-copytext]");
+    if (!t) return;
+    if (t.dataset.copytext !== undefined) {
+      const text = $(t.dataset.copytext).textContent;
+      try { await navigator.clipboard.writeText(text); t.textContent = "Copied"; }
+      catch { window.prompt("Copy these commands:", text); }
+      setTimeout(() => { t.textContent = "Copy"; }, 1600);
+      return;
+    }
+    if (!app.plants.length) return toast("The simulator is still loading");
+    const def = t.dataset.play && SCENARIOS.find((x) => x.id === t.dataset.play);
+    if (def) return playScenario(def);
+    engage();
+    selectTab($("t-break"));
+    document.querySelectorAll(".scn").forEach((b) => b.classList.remove("on"));
+    toConsole();
+    await startRun({ seed: $("seed").value.trim() || "7", profile: $("profile").value || "manual-3", plant: t.dataset.plant });
+    toast(`Planted ${t.dataset.plant}. Now break the cluster, then finish and judge.`, false, 5000);
+  });
 }
 
 boot();

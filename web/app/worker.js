@@ -85,7 +85,7 @@ function mutate(sess, op, args) {
 }
 
 function frame(opts = {}) {
-  const st = call(S.id, "state", { messages: 120 });
+  const st = call(S.id, "state", { messages: 0 });
   const out = { state: st };
   // Events delivered since the last frame. If more arrived than a frame carries,
   // the frame carries the latest and says how many it skipped.
@@ -104,6 +104,7 @@ function frame(opts = {}) {
     S.pending = ops.pending || [];
   }
   if (opts.logs) out.logs = readLogs(S, st, opts.logs.group, opts.logs.window || 40);
+  if (opts.rings) out.rings = readRings(S, st, opts.rings.group);
   if (st.invariant_flags !== S.flags || opts.verdict) {
     S.flags = st.invariant_flags;
     out.verdict = call(S.id, "verdict", { context: 12, limit: 40 });
@@ -124,6 +125,38 @@ function readLogs(sess, st, group, window) {
     }
   }
   return { group, from, to: maxEnd, nodes: logs };
+}
+
+// Which leader epoch wrote each record of one group on each node, as runs
+// [from, to, epoch]: what colours the 3D towers. Within one term and incarnation a
+// log only grows, so just the new records are read; anything else reads it again.
+function readRings(sess, st, group) {
+  const cache = ((sess.rings ||= {})[group] ||= {});
+  const nodes = {};
+  for (const n of st.nodes) {
+    const g = (n.groups || []).find((x) => x.name === group);
+    nodes[n.id] = null;
+    if (!n.up || !g) continue;
+    let c = cache[n.id];
+    if (!c || c.inc !== n.incarnation || c.term !== g.term || g.log_end < c.end || ++c.age > 40) c = { inc: n.incarnation, term: g.term, end: 0, runs: [], age: 0 };
+    if (g.log_end > c.end) {
+      let records;
+      try {
+        records = call(sess.id, "log", { node: n.id, group, from: c.end, limit: g.log_end - c.end }).records || [];
+      } catch (e) {
+        continue; // a node that is down has no open log
+      }
+      for (const r of records) {
+        const last = c.runs[c.runs.length - 1];
+        if (last && last[1] === r.offset && last[2] === r.epoch) last[1]++;
+        else c.runs.push([r.offset, r.offset + 1, r.epoch]);
+        c.end = r.offset + 1;
+      }
+    }
+    cache[n.id] = c;
+    nodes[n.id] = c.runs;
+  }
+  return { group, nodes };
 }
 
 function input({ op, args, view }) {
@@ -205,9 +238,9 @@ function peek({ event, group, window }) {
         exact = false;
       }
     }
-    st = call(P.id, "state", { messages: 120 });
+    st = call(P.id, "state", { messages: 0 });
     const around = call(P.id, "events", { since: Math.max(0, st.events - 30), limit: 30 });
-    return { state: st, events: around.events || [], logs: readLogs(P, st, group, window || 40), exact, event };
+    return { state: st, events: around.events || [], logs: readLogs(P, st, group, window || 40), rings: readRings(P, st, group), exact, event };
   } finally {
     api.close(P.id);
   }

@@ -1,5 +1,6 @@
-// Runs before anything else: applies the saved theme and draws the loader, a
-// dial whose ticks light and whose core grows as the simulator downloads.
+// Runs before anything else: applies the saved theme and draws the loader, the
+// logo putting itself together as the simulator downloads: the ring first, then
+// the log's entries from the bottom up, the newest last.
 (function () {
   try {
     var t = localStorage.getItem("ringlog-theme");
@@ -9,39 +10,30 @@
   var svg = document.getElementById("loadrings");
   if (!svg) return;
   var NS = "http://www.w3.org/2000/svg";
-  var N = 60;
-  function el(name, attrs) {
-    var e = document.createElementNS(NS, name);
-    for (var k in attrs) e.setAttribute(k, attrs[k]);
+  function path(d, fill, opacity) {
+    var e = document.createElementNS(NS, "path");
+    e.setAttribute("d", d);
+    e.setAttribute("fill", fill);
+    if (opacity) e.setAttribute("opacity", opacity);
     svg.appendChild(e);
     return e;
   }
-  el("circle", { cx: 120, cy: 120, r: 112, fill: "var(--bark)" });
-  [26, 52, 78].forEach(function (r) {
-    el("circle", { cx: 120, cy: 120, r: r, fill: "none", stroke: "var(--mud)", "stroke-opacity": ".35" });
+  var RING = "M30 2.07A30 30 0 0 0 30 61.93V44.85A13 13 0 0 1 30 19.15Z";
+  var BARS = ["M34 44.67H59.19A30 30 0 0 1 34 61.93Z", "M34 23.33H60.72A30 30 0 0 1 60.72 40.67H34Z", "M34 2.07A30 30 0 0 1 59.19 19.33H34Z"];
+  path(RING + BARS.join(""), "var(--ink)", "0.12");
+  var ring = path(RING, "var(--ink)");
+  var bars = BARS.map(function (d, i) {
+    var b = path(d, i === 2 ? "var(--signal)" : "var(--ink)");
+    b.setAttribute("class", "bar");
+    return b;
   });
-  var ticks = [];
-  for (var i = 0; i < N; i++) {
-    var a = (i / N) * Math.PI * 2 - Math.PI / 2;
-    var inner = i % 5 === 0 ? 92 : 97;
-    ticks.push(el("line", {
-      x1: 120 + Math.cos(a) * inner, y1: 120 + Math.sin(a) * inner,
-      x2: 120 + Math.cos(a) * 106, y2: 120 + Math.sin(a) * 106,
-      stroke: "var(--mud)", "stroke-width": i % 5 === 0 ? 2.4 : 1.6, "stroke-opacity": ".45",
-    }));
-  }
-  var core = el("circle", { cx: 120, cy: 120, r: 0, fill: "var(--heart)" });
-  core.style.transition = "r .5s ease";
-  el("circle", { cx: 120, cy: 120, r: 4, fill: "var(--bark)" });
   window.__loader = {
     set: function (f) {
-      f = Math.max(0, Math.min(1, f));
-      var n = Math.round(f * N);
-      for (var i = 0; i < N; i++) {
-        ticks[i].setAttribute("stroke", i < n ? "var(--sap)" : "var(--mud)");
-        ticks[i].setAttribute("stroke-opacity", i < n ? "1" : ".45");
-      }
-      core.setAttribute("r", (78 * Math.sqrt(f)).toFixed(1));
+      var part = function (from, to) { return Math.max(0, Math.min(1, (f - from) / (to - from))); };
+      ring.style.opacity = part(0, 0.35);
+      bars[0].style.transform = "scaleX(" + part(0.3, 0.55) + ")";
+      bars[1].style.transform = "scaleX(" + part(0.55, 0.8) + ")";
+      bars[2].style.transform = "scaleX(" + part(0.85, 1) + ")";
     },
   };
   window.__loader.set(0.06);

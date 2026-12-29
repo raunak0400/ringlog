@@ -1,9 +1,7 @@
 // The side panels: per-node log strips, the event feed and the client operations.
-const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+import { epochColor } from "./model.js";
 
-// One colour per leader epoch, chosen to read on both themes.
-const EPOCH = ["#6d7fa8", "#3d7be0", "#d9901f", "#219c77", "#8a72d6", "#c95f86", "#2f9bbd", "#a8912f"];
-export const epochColor = (e) => EPOCH[((e % EPOCH.length) + EPOCH.length) % EPOCH.length];
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
 export class LogView {
   constructor(el) {
@@ -58,19 +56,19 @@ export class LogView {
       <div class="axis"><span></span><div><span>${from}</span><span>${to}</span></div></div>
       <div class="loglegend"><span><i style="background:${epochColor(1)}"></i>epoch 1</span><span><i style="background:${epochColor(2)}"></i>2</span><span><i style="background:${epochColor(3)}"></i>3 …</span>
       <span><i style="background:var(--ink-dim);opacity:.45"></i>not committed</span><span><i style="outline:2px solid var(--ember);background:transparent"></i>diverges</span>
-      <span><i style="background:var(--leaf)"></i>high watermark</span><span><i style="border-left:2px dotted var(--frost)"></i>synced</span></div>`;
+      <span><i style="background:var(--ink)"></i>high watermark</span><span><i style="border-left:2px dotted var(--frost)"></i>synced</span></div>`;
   }
 }
 
 const KINDS = [
-  ["peer", "var(--sap)", "Raft"],
-  ["request", "var(--leaf)", "requests"],
-  ["response", "var(--leaf-2)", "responses"],
+  ["peer", "var(--msg)", "Raft"],
+  ["request", "var(--client)", "requests"],
+  ["response", "var(--msg-2)", "responses"],
   ["tick", "var(--ink-dim)", "timers"],
   ["client-timer", "var(--line-2)", "client timers"],
   ["checkpoint", "var(--frost)", "checks"],
   ["conn-closed", "var(--ember)", "closed"],
-  ["input", "var(--heart)", "your inputs"],
+  ["input", "var(--signal)", "your inputs"],
 ];
 const KCOLOR = Object.fromEntries(KINDS.map(([k, c]) => [k, c]));
 

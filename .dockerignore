@@ -5,6 +5,7 @@ reports
 conformance
 protocol/captures
 web/dist
+web/media
 **/node_modules
 **/.venv
 *.exe

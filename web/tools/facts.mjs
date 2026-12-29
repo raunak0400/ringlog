@@ -60,11 +60,23 @@ for (const b of get("sim:planted_bugs.bugs")) {
   plants[b.planted_bug] = {
     seeds: b.seeds,
     caught: b.seeds_where_an_invariant_fired,
+    invariants: [...new Set(b.by_profile.flatMap((p) => Object.keys(p.seeds_by_invariant || {})))].sort(),
     source: `reports/sim.json: planted_bugs.bugs[planted_bug=${b.planted_bug}]`,
   };
 }
 
-const out = JSON.stringify({ generated_by: "web/tools/facts.mjs from reports/*.json", facts, plants }, null, 2) + "\n";
+// The client matrix, one status per client and operation.
+const cells = get("matrix:cells");
+const clients = [...new Set(Object.keys(cells).map((c) => c.split("/")[0]))].sort();
+const operations = [...new Set(Object.keys(cells).map((c) => c.split("/")[1]))].sort();
+const matrix = {
+  clients,
+  operations,
+  cells: Object.fromEntries(clients.map((c) => [c, operations.map((o) => cells[`${c}/${o}`] || "not_run")])),
+  source: "reports/matrix.json: cells",
+};
+
+const out = JSON.stringify({ generated_by: "web/tools/facts.mjs from reports/*.json", facts, plants, matrix }, null, 2) + "\n";
 const args = process.argv.slice(2);
 const target = args[0] === "--out" ? args[1] : path.join(root, "web", "facts.json");
 if (args[0] === "--check") {

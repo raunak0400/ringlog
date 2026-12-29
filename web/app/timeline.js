@@ -1,7 +1,7 @@
 // The timeline under the stage: virtual time from 0 to now, with a mark for each of
 // your inputs, each election in the group in focus, each invariant flag and the
 // finish. Clicking a mark rewinds the cluster to that moment.
-import { withA } from "./scene.js";
+import { withA } from "./model.js";
 
 const GLYPH = { crash: "⏻", restart: "↻", partition: "✂", heal: "∞", slow_disk: "⧗", stall_clock: "❄", network: "≈", finish: "⚖", step: "·" };
 

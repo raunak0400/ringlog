@@ -1,64 +1,37 @@
-// The living cluster diagram, drawn on a canvas. Each broker is a dial: the
-// solid core is the committed log of the Raft group in focus (its radius grows
-// with the high watermark, on one scale for every node, so a lagging follower
-// has a smaller core), the amber band outside it is what the node has written
-// but not committed, and the leader's bezel is lit. Messages are points of
-// light travelling along the links; a crash cracks the dial.
-//
-// Everything drawn comes from the simulator's `state` and `events` results. Two
-// things are drawn by inference and say so here: a delivered response event names
-// its client but not the node that sent it, so it is drawn from the node that
-// client last sent a request to; and when the dropped-message counter rises, sparks
-// are drawn on a cut link (or, with no cut, on a random link), since a lost message
-// is never delivered and so never appears as an event.
+// The flat stage, drawn on a 2D canvas: what the page shows when WebGL2 is not
+// available (scene3d.js is the usual one). Each broker is a dial: the solid core
+// is the committed log of the Raft group in focus (its radius grows with the high
+// watermark, on one scale for every node), the amber band outside it is what the
+// node has written but not committed, and the leader's bezel is lit.
 
-const TAU = Math.PI * 2;
-const GROUP_RE = /(metadata|sim-data-\d+|__consumer_offsets-\d+)/;
-const ease = (t) => 1 - Math.pow(1 - Math.min(1, Math.max(0, t)), 3);
-const back = (t) => { t = Math.min(1, Math.max(0, t)); const c = 1.9; return 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2); };
-const lerp = (a, b, t) => a + (b - a) * t;
+import { ClusterModel, ROLE_LABEL, TAU, lerp, ease, back, niceUnit, withA, mix } from "./model.js";
 
 function rng(seed) { // small deterministic noise for organic shapes
   let s = seed >>> 0 || 1;
   return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
 }
 
-export const ROLE_LABEL = { leader: "leader", follower: "follower", candidate: "candidate", "pre-candidate": "pre-candidate" };
-
-export class Scene {
+export class Scene extends ClusterModel {
   constructor(canvas, hits, cb) {
+    super(hits, cb);
     this.c = canvas;
     this.ctx = canvas.getContext("2d");
-    this.hits = hits;
-    this.cb = cb; // {menu(id, x, y), plug(id), isolate(id)}
-    this.nodes = new Map();
-    this.clients = new Map();
-    this.clientKinds = {};
-    this.lastReq = {};
-    this.parts = [];
-    this.fx = [];
-    this.focus = "sim-data-0";
     this.scale = 200; // records that fill a core
-    this.reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
-    matchMedia("(prefers-reduced-motion: reduce)").addEventListener?.("change", (e) => { this.reduced = e.matches; });
-    this.cut = new Set();
-    this.dropped = 0;
-    this.drag = null;
-    this.peeking = false;
     this.readColors();
     this.bindPointer();
     new ResizeObserver(() => this.resize()).observe(canvas.parentElement);
     this.resize();
   }
 
-  readColors() {
-    const cs = getComputedStyle(document.documentElement);
-    this.col = {};
-    for (const k of ["paper", "paper-2", "paper-3", "card", "stage", "ink", "ink-2", "ink-dim", "line", "line-2", "heart", "heart-2", "sap", "sap-hi", "sapwood",
-      "leaf", "leaf-2", "ember", "frost", "mud", "bark", "ash", "flight"]) this.col[k] = cs.getPropertyValue("--" + k).trim() || "#888";
-    this.dark = (cs.getPropertyValue("color-scheme") || "").includes("dark");
-    this.fontMono = cs.getPropertyValue("--mono").trim() || "monospace";
-    this.fontDisplay = cs.getPropertyValue("--display").trim() || "serif";
+  newNode(nd) {
+    const r = rng(nd.id * 7919 + 13);
+    nd.cracks = Array.from({ length: 4 }, (_, k) => {
+      const a0 = (k / 4) * TAU + r() * 1.1;
+      const pts = [];
+      let a = a0;
+      for (let s = 0; s <= 6; s++) { pts.push([a, s / 6]); a += (r() - 0.5) * 0.35; }
+      return pts;
+    });
   }
 
   resize() {
@@ -69,39 +42,6 @@ export class Scene {
     this.c.width = Math.round(this.w * dpr);
     this.c.height = Math.round(this.h * dpr);
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    this.layout();
-  }
-
-  setCluster(n) {
-    for (const nd of this.nodes.values()) nd.hit.remove();
-    this.nodes.clear();
-    this.clients.clear();
-    this.clientKinds = {};
-    this.lastReq = {};
-    this.parts = [];
-    this.fx = [];
-    this.cut = new Set();
-    this.dropped = 0;
-    for (let id = 1; id <= n; id++) {
-      const r = rng(id * 7919 + 13);
-      const bark = Array.from({ length: 48 }, () => r());
-      const cracks = Array.from({ length: 4 }, (_, k) => {
-        const a0 = (k / 4) * TAU + r() * 1.1;
-        const pts = [];
-        let a = a0;
-        for (let s = 0; s <= 6; s++) { pts.push([a, s / 6]); a += (r() - 0.5) * 0.35; }
-        return pts;
-      });
-      const hit = document.createElement("button");
-      hit.className = "hit";
-      hit.type = "button";
-      hit.dataset.node = id;
-      hit.addEventListener("click", (e) => { if (e.detail === 0) this.cb.menu(id, true); });
-      this.hits.appendChild(hit);
-      this.nodes.set(id, { id, hit, bark, cracks, st: null, g: null, up: true, core: 0, sap: 0, crack: 0, gray: 0, crown: 0,
-        crownT: -1e9, pulseT: -1e9, beatT: -1e9, truncT: -1e9, restartT: -1e9, off: [0, 0], iso: 0, dragOff: null, lastBeat: 0 });
-    }
-    this.n = n;
     this.layout();
   }
 
@@ -169,98 +109,12 @@ export class Scene {
       });
     }
   }
-  set clientKinds(k) {
-    const changed = JSON.stringify(k) !== JSON.stringify(this._kinds || {});
-    this._kinds = k;
-    if (changed && this.clients) this.layoutClients();
-  }
-  get clientKinds() { return this._kinds || {}; }
-
-  client(id) {
-    let c = this.clients.get(id);
-    if (!c) {
-      c = { id, x: undefined, y: undefined, flash: -1e9 };
-      this.clients.set(id, c);
-      this.layoutClients();
-    }
-    return c;
-  }
-
   pos(nd) {
     const iso = nd.iso;
     const ox = Math.cos(nd.a) * iso * this.R * 0.55;
     const oy = Math.sin(nd.a) * iso * this.R * 0.55;
     const d = nd.dragOff || [0, 0];
     return [nd.hx + ox + d[0] + nd.off[0], nd.hy + oy + d[1] + nd.off[1]];
-  }
-
-  // ---------------------------------------------------------------- state
-  // Applies a state result. With fx false (time travel, replays) nothing animates.
-  update(st, fx = true, now = performance.now()) {
-    if (!st) return;
-    const prevCut = this.cut;
-    this.cut = new Set((st.cut_links || []).map(([a, b]) => a + ">" + b));
-    if (fx) {
-      for (const k of this.cut) if (!prevCut.has(k)) { const [a, b] = k.split(">").map(Number); this.tear(a, b, now); }
-      if (prevCut.size && !this.cut.size) this.mend(now);
-    }
-    let maxHw = 0;
-    for (const n of st.nodes) for (const g of n.groups || []) if (g.name === this.focus) maxHw = Math.max(maxHw, g.log_end);
-    this.scaleTarget = Math.max(120, maxHw * 1.25);
-    if (!fx) this.scale = this.scaleTarget;
-    const events = [];
-    for (const n of st.nodes) {
-      const nd = this.nodes.get(n.id);
-      if (!nd) continue;
-      const g = (n.groups || []).find((x) => x.name === this.focus) || null;
-      const was = nd.st;
-      const wasG = nd.g;
-      nd.st = n;
-      nd.g = g;
-      nd.groups = n.groups || [];
-      if (!fx || !was) {
-        nd.up = n.up;
-        nd.gray = n.up ? 0 : 1;
-        nd.crack = n.up ? 0 : 1;
-        nd.core = g ? g.high_watermark : nd.core;
-        nd.sap = g ? g.log_end - g.high_watermark : 0;
-        nd.crown = g && g.role === "leader" ? 1 : 0;
-        continue;
-      }
-      if (was.up && !n.up) { this.crash(nd, now); events.push({ kind: "crash", node: n.id }); }
-      if (!was.up && n.up) { nd.restartT = now; events.push({ kind: "restart", node: n.id }); }
-      nd.up = n.up;
-      if (g && wasG) {
-        if (g.high_watermark > wasG.high_watermark) nd.pulseT = now;
-        if (g.log_end < wasG.log_end && n.incarnation === was.incarnation) { nd.truncT = now; this.debris(nd, now, this.col.ember, 10); }
-        if (g.role === "leader" && (wasG.role !== "leader" || g.term > wasG.term)) {
-          nd.crownT = now;
-          this.burst(nd, now);
-          events.push({ kind: "elected", node: n.id, term: g.term, group: g.name });
-        }
-      }
-      // elections in the other groups: a small flash on that group's badge
-      for (const og of n.groups || []) {
-        const pg = (was.groups || []).find((x) => x.name === og.name);
-        if (pg && og.role === "leader" && (pg.role !== "leader" || og.term > pg.term) && og.name !== this.focus) {
-          (nd.badgeT ||= {})[og.name] = now;
-        }
-      }
-    }
-    // isolation: a node cut off both ways from every other node drifts outward
-    for (const nd of this.nodes.values()) {
-      let all = true;
-      for (const o of this.nodes.values()) if (o !== nd && !(this.cut.has(nd.id + ">" + o.id) && this.cut.has(o.id + ">" + nd.id))) all = false;
-      nd.isoTarget = all && this.n > 1 ? 1 : 0;
-      if (!fx) nd.iso = nd.isoTarget;
-    }
-    const dropped = (st.stats && st.stats.Dropped) || 0;
-    if (fx && dropped > this.dropped) this.sparks(Math.min(8, dropped - this.dropped), now);
-    this.dropped = dropped;
-    this.net = st.network;
-    this.now = st.now_ms;
-    this.updateHits();
-    return events;
   }
 
   updateHits() {
@@ -273,73 +127,6 @@ export class Scene {
       const label = !nd.up ? `Node ${nd.id}, down. Open its menu to restart it.`
         : `Node ${nd.id}, ${g ? ROLE_LABEL[g.role] || g.role : "starting"} of ${this.focus}${g ? `, term ${g.term}, log end ${g.log_end}, high watermark ${g.high_watermark}` : ""}. Open its fault menu.`;
       if (nd.hit.getAttribute("aria-label") !== label) nd.hit.setAttribute("aria-label", label);
-    }
-  }
-
-  setFocus(group) { this.focus = group; }
-
-  // Delivered events become particles that arrive at the event's virtual time.
-  addEvents(events, travel, budget = 140) {
-    if (this.reduced) {
-      for (const e of events) this.glowFor(e);
-      return;
-    }
-    let n = 0;
-    const step = events.length > budget ? events.length / budget : 1;
-    for (let i = 0; i < events.length; i += step) {
-      const e = events[Math.floor(i)];
-      const p = this.particleFor(e, travel);
-      if (p) { this.parts.push(p); n++; }
-    }
-    if (this.parts.length > 900) this.parts.splice(0, this.parts.length - 900);
-    return n;
-  }
-
-  classify(e) {
-    const t = e.text || "";
-    if (e.kind === "peer") {
-      const m = GROUP_RE.exec(t);
-      const group = m ? m[1] : "";
-      if (/^(PreVote|RequestVote|pre-vote reply|vote reply)/.test(t)) return { color: this.col.ember, r: 3.2, group, vote: true };
-      if (/^AppendEntries reply/.test(t)) return { color: this.col["sap-hi"], r: 2.2, group };
-      if (/^AppendEntries/.test(t)) {
-        const beat = /\b0 bytes of batches/.test(t);
-        return { color: this.col.flight, r: beat ? 2.4 : 3.6, group, beat };
-      }
-      return { color: this.col["ink-dim"], r: 2, group };
-    }
-    if (e.kind === "request") return { color: this.col.leaf, r: /^Produce/.test(t) ? 3.2 : 2.4, client: true };
-    if (e.kind === "response") return { color: this.col["leaf-2"], r: 2.2, client: true };
-    return null;
-  }
-
-  particleFor(e, travel) {
-    const k = this.classify(e);
-    if (!k) return null;
-    let from, to;
-    if (e.kind === "peer") {
-      from = { n: e.from }; to = { n: e.node };
-    } else if (e.kind === "request") {
-      this.lastReq[e.client] = e.node;
-      this.client(e.client);
-      from = { c: e.client }; to = { n: e.node };
-    } else if (e.kind === "response") {
-      const node = this.lastReq[e.client];
-      if (!node) return null;
-      this.client(e.client);
-      from = { n: node }; to = { c: e.client };
-    }
-    if (from.n && !this.nodes.has(from.n)) return null;
-    if (to.n && !this.nodes.has(to.n)) return null;
-    const dim = k.group && k.group !== this.focus;
-    return { from, to, tA: e.t_ms, dur: travel, color: k.color, r: k.r * (dim ? 0.75 : 1), alpha: dim ? 0.38 : 1,
-      beat: k.beat && !dim, vote: k.vote, started: false, wob: Math.random() * TAU };
-  }
-
-  glowFor(e) {
-    if (e.kind === "peer" && e.from) {
-      const nd = this.nodes.get(e.from);
-      if (nd) nd.glow = performance.now();
     }
   }
 
@@ -388,6 +175,11 @@ export class Scene {
       this.fx.push({ type: "shock", nd, t0: now, dur: 900, color: this.col.ember });
       this.debris(nd, now, this.col.ember, 10);
     }
+  }
+  truncated(nd, from, to, now, sameIncarnation) {
+    if (!sameIncarnation) return;
+    nd.truncT = now;
+    this.debris(nd, now, this.col.ember, 10);
   }
   sparks(n, now) {
     const links = [];
@@ -958,33 +750,4 @@ export class Scene {
     }
     this.fx = keep;
   }
-}
-
-function niceUnit(x) {
-  const p = Math.pow(10, Math.floor(Math.log10(Math.max(1, x))));
-  for (const m of [1, 2, 5, 10]) if (m * p >= x) return m * p;
-  return 10 * p;
-}
-
-// colour helpers: the palette comes from CSS custom properties as hex or rgb()
-const parsed = new Map();
-function rgb(c) {
-  if (parsed.has(c)) return parsed.get(c);
-  let r = 128, g = 128, b = 128;
-  const s = c.trim();
-  if (s[0] === "#") {
-    const h = s.length === 4 ? s.slice(1).split("").map((x) => x + x).join("") : s.slice(1, 7);
-    r = parseInt(h.slice(0, 2), 16); g = parseInt(h.slice(2, 4), 16); b = parseInt(h.slice(4, 6), 16);
-  } else {
-    const m = s.match(/[\d.]+/g);
-    if (m) [r, g, b] = m.map(Number);
-  }
-  const v = [r, g, b];
-  parsed.set(c, v);
-  return v;
-}
-export function withA(c, a) { const [r, g, b] = rgb(c); return `rgba(${r},${g},${b},${Math.max(0, Math.min(1, a)).toFixed(3)})`; }
-export function mix(c1, c2, t) {
-  const a = rgb(c1), b = rgb(c2);
-  return `rgb(${Math.round(lerp(a[0], b[0], t))},${Math.round(lerp(a[1], b[1], t))},${Math.round(lerp(a[2], b[2], t))})`;
 }
