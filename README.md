@@ -183,11 +183,9 @@ flowchart TB
 [`docs/DESIGN.md`](docs/DESIGN.md) is the full design. [`docs/BUILD_NOTES.md`](docs/BUILD_NOTES.md)
 records what went wrong during the build and how each problem was found.
 
-## How it was built, and why you can check it
+## Why you can check it
 
-Ringlog was built by its owner directing AI coding agents
-(Anthropic's Claude, through Claude Code); the code was not typed by
-hand. What stands behind it is outside verification, not trust in
+What stands behind Ringlog is outside verification, not trust in
 the author: every client test must pass against real Apache Kafka before it counts
 against Ringlog; the wire codec is generated from Apache Kafka's own message
 definitions and checked against bytes recorded from real clients talking to real Kafka;
