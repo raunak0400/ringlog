@@ -23,7 +23,7 @@ Unmodified Kafka clients and Apache Kafka's own command-line tools are the judge
 <a href="https://ringlog.raunakj.wtf/">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/demo-desktop-dark.jpg">
-  <img alt="The demo page: three brokers drawn as dials showing their committed logs, with messages in flight between them, a timeline and the fault controls" src="docs/img/demo-desktop-light.jpg" width="860">
+  <img alt="The demo page part-way through a planted-bug scenario: three brokers drawn as towers of rings, coloured by the leader epoch that wrote their records, the old leader cut off from the other two, with the scenarios, log strips, timeline and fault controls around them" src="docs/img/demo-desktop-light.jpg" width="860">
 </picture>
 </a>
 
@@ -60,6 +60,9 @@ Not built: transactions and fetch sessions. The [limits](#limits-stated-plainly)
 
 **[ringlog.raunakj.wtf](https://ringlog.raunakj.wtf/)** runs the cluster simulator in your browser: the same Go code as
 `internal/sim`, compiled to WebAssembly and run in a Web Worker, not a recording.
+
+Each broker is drawn as a tower of rings that is its log. A ring is a run of records, its colour is the leader epoch
+that wrote them, so an election shows up as a new colour, and a ring stays pale until its records are committed.
 
 Pull a broker's plug, drag a broker away to cut its links, stall a clock, slow a disk, or add loss, duplicates and
 delay. Plant one of the simulator's bugs and press **Finish and judge**. Every violation has a button that rewinds the
