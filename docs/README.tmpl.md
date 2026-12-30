@@ -23,7 +23,7 @@ Unmodified Kafka clients and Apache Kafka's own command-line tools are the judge
 <a href="https://ringlog.raunakj.wtf/">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/demo-desktop-dark.jpg">
-  <img alt="The demo page part-way through a planted-bug scenario: three brokers drawn as towers of rings, coloured by the leader epoch that wrote their records, the old leader cut off from the other two, with the scenarios, log strips, timeline and fault controls around them" src="docs/img/demo-desktop-light.jpg" width="860">
+  <img alt="The demo's opening screen: the headline “Try to make it lose a record” above three brokers drawn as towers of rings, with replication messages flying between the leader and its two followers" src="docs/img/demo-desktop-light.jpg" width="860">
 </picture>
 </a>
 
@@ -64,13 +64,24 @@ Not built: transactions and fetch sessions. The [limits](#limits-stated-plainly)
 Each broker is drawn as a tower of rings that is its log. A ring is a run of records, its colour is the leader epoch
 that wrote them, so an election shows up as a new colour, and a ring stays pale until its records are committed.
 
+<table>
+<tr>
+<td width="50%"><img alt="Node 2 has lost power and gone grey; node 1 has just been elected leader in term 2 and a wave spreads out from it" src="docs/img/demo-kill-leader.jpg" width="100%"></td>
+<td width="50%"><img alt="The old leader is caged off from the cluster while the other two write under a new epoch, shown as orange rings" src="docs/img/demo-split-brain.jpg" width="100%"></td>
+</tr>
+<tr>
+<td align="center"><b>Pull the leader's plug.</b> The other two elect a new one, and every acknowledged record survives.</td>
+<td align="center"><b>Plant a bug and cut the leader off.</b> The majority moves on in a new epoch, in orange.</td>
+</tr>
+</table>
+
 Pull a broker's plug, drag a broker away to cut its links, stall a clock, slow a disk, or add loss, duplicates and
 delay. Plant one of the simulator's bugs and press **Finish and judge**. Every violation has a button that rewinds the
 cluster to the moment it happened, and the address bar carries the seed and every input, so a copied link replays the
 same run with the same hash as the native build.
 
 <div align="center">
-<img alt="A caught violation: the planted ack-before-quorum bug breaks three invariants, and each flag has a button that rewinds the cluster to that moment" src="docs/img/demo-caught.jpg" width="760">
+<img alt="A caught violation: the planted ack-before-quorum bug breaks three invariants, and each flag has a button that rewinds the cluster to that moment" src="docs/img/demo-caught.jpg" width="860">
 </div>
 
 ## Quickstart
